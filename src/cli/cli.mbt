@@ -3836,12 +3836,23 @@ fn cmd_compact(dir : String) -> Unit raise @io.IoError {
     // so committed cursor positions point past the new end (6.6): clearing
     // the files makes consumers restart from 0 instead of silently skipping.
     let cleared = @backend_native.clear_cursor_files(dir)
+    // The DEDUP sidecar stores per-record offsets. Compaction renumbers the
+    // offset space, so those rows no longer identify the records they were
+    // appended for: a later crash-recovery scan would trust a stale maximum
+    // offset and skip the new tail (a replayed ID then duplicates). Drop the
+    // sidecar; the embedded __uid= markers rebuild it on the next dedup run.
+    let dedup_cleared = @backend_native.remove_file(dir + "/" + DEDUP_FILE)
     println("compacted " + n.to_string() + " records")
     println(
       "cursors cleared: " +
       cleared.to_string() +
       " file(s) (offsets renumbered; consumers restart from 0)",
     )
+    if dedup_cleared {
+      println(
+        "dedup index cleared: renumbered offsets no longer match its rows (rebuilt from the log on the next dedup run)",
+      )
+    }
     close_log(log)
     quota_recalc_storage_quiet(dir)
   })
@@ -3865,12 +3876,23 @@ fn cmd_compact_expired(dir : String, ttl : String) -> Unit raise @io.IoError {
     // Same cursor rule as compact: the rewrite renumbers the offset space,
     // so committed positions would silently skip the renumbered records.
     let cleared = @backend_native.clear_cursor_files(dir)
+    // The DEDUP sidecar stores per-record offsets. Compaction renumbers the
+    // offset space, so those rows no longer identify the records they were
+    // appended for: a later crash-recovery scan would trust a stale maximum
+    // offset and skip the new tail (a replayed ID then duplicates). Drop the
+    // sidecar; the embedded __uid= markers rebuild it on the next dedup run.
+    let dedup_cleared = @backend_native.remove_file(dir + "/" + DEDUP_FILE)
     println("compacted " + n.to_string() + " records")
     println(
       "cursors cleared: " +
       cleared.to_string() +
       " file(s) (offsets renumbered; consumers restart from 0)",
     )
+    if dedup_cleared {
+      println(
+        "dedup index cleared: renumbered offsets no longer match its rows (rebuilt from the log on the next dedup run)",
+      )
+    }
     close_log(log)
     quota_recalc_storage_quiet(dir)
   })
@@ -4580,6 +4602,11 @@ fn cmd_purge(
     // keys there are no tombstones to reclaim and compaction is skipped
     // entirely: the offset space, and every cursor, stay untouched.
     let mut cursors_cleared = 0
+    // Same renumbering rule as compact: the DEDUP rows carry offsets that no
+    // longer identify their records, so drop the sidecar (the embedded
+    // __uid= markers rebuild it) rather than let crash recovery trust a stale
+    // maximum offset.
+    let mut dedup_cleared = false
     let mut live = 0
     if keys.length() > 0 {
       ignore(log.delete_many(keys, now))
@@ -4588,6 +4615,7 @@ fn cmd_purge(
         seg.writer.close()
       })
       cursors_cleared = @backend_native.clear_cursor_files(dir)
+      dedup_cleared = @backend_native.remove_file(dir + "/" + DEDUP_FILE)
     } else {
       // Same definition compact reports: the live (non-deleted, latest) view.
       live = log.snapshot().length()
@@ -4630,6 +4658,8 @@ fn cmd_purge(
         remaining.to_string() +
         ",\"cursors_cleared\":" +
         cursors_cleared.to_string() +
+        ",\"dedup_cleared\":" +
+        (if dedup_cleared { "true" } else { "false" }) +
         "}",
       )
     } else {
@@ -4666,6 +4696,11 @@ fn cmd_purge(
           "cursors cleared: " +
           cursors_cleared.to_string() +
           " file(s) (offset space renumbered by compaction; consumers restart from 0)",
+        )
+      }
+      if dedup_cleared {
+        println(
+          "dedup index cleared: renumbered offsets no longer match its rows (rebuilt from the log on the next dedup run)",
         )
       }
     }
@@ -6412,7 +6447,7 @@ fn cmd_ingest(
     raise @io.IoError::Invalid("source is a directory: " + file)
   }
   let dedup = match opts.dedup_field_bytes {
-    Some(_) => Some(load_dedup(dir))
+    Some(_) => Some(load_dedup_state(dir))
     None => None
   }
   let cursor_name = ingest_cursor_name(file, cursor_name_opt)
@@ -6937,7 +6972,9 @@ fn load_dedup_locked(
   let mut have_sidecar = false
   if @backend_native.file_exists(path) {
     let data = @backend_native.read_file(path)
-    let (rows, _) = split_complete_lines(data, true)
+    // Only complete rows count: a crash-truncated tail is ignored and the
+    // log-side scan below rebuilds whatever it covered.
+    let (rows, _) = split_complete_lines(data, false)
     for row in rows {
       let mut tab = -1
       let mut i = 0
@@ -6952,14 +6989,24 @@ fn load_dedup_locked(
         let off_s = @utf8.decode(@core.slice(row, 0, tab)) catch { _ => "0" }
         let off = @string.parse_int64(off_s) catch { _ => (0 : Int64) }
         let uid = @core.slice(row, tab + 1, row.length())
-        seen.set(uid, true)
-        let o = off.reinterpret_as_uint64()
-        if !have_sidecar || o >= scan_from {
-          scan_from = o + (1 : UInt64)
-          have_sidecar = true
+        // A partial append can glue two rows together; a valid uid never
+        // carries a tab, so such a row is skipped instead of poisoning `seen`.
+        if dedup_uid_ok(uid) {
+          seen.set(uid, true)
+          let o = off.reinterpret_as_uint64()
+          if !have_sidecar || o >= scan_from {
+            scan_from = o + (1 : UInt64)
+            have_sidecar = true
+          }
         }
       }
     }
+  }
+  // A compact/purge renumbered the offset space below the sidecar's last row:
+  // its offsets are stale, so rebuild the log tail from the new head. `seen`
+  // keeps every ID the sidecar did carry.
+  if have_sidecar && scan_from > log.next_offset() {
+    scan_from = 0
   }
   let pending : Array[(UInt64, Bytes)] = []
   log.for_each_while(scan_from, log.next_offset(), rec => {
@@ -6978,14 +7025,137 @@ fn load_dedup_locked(
 }
 
 ///|
-/// Load the dedup set in its own write transaction (for command entry points).
-fn load_dedup(dir : String) -> @hashmap.HashMap[Bytes, Bool] raise @io.IoError {
+/// Incrementally refreshed dedup state for one ingestion process. `seen` is
+/// the in-memory ID set, `file_pos` is how many bytes of `<dir>/DEDUP` this
+/// process has consumed, and `scan_from` is the log offset whose embedded
+/// `__uid=` markers are already folded in. A long-lived HTTP writer and CLI
+/// agents share one directory: refreshing both tails before each window lets
+/// each see IDs the others wrote. Loading the set once at startup instead
+/// made an HTTP gateway that started before a CLI ingest re-ingest the same
+/// ID (measured: records 2 -> 3 for one logical event).
+struct DedupState {
+  seen : @hashmap.HashMap[Bytes, Bool]
+  mut file_pos : Int64
+  mut scan_from : UInt64
+}
+
+///|
+fn load_dedup_state_locked(
+  dir : String,
+  log : CliLog,
+) -> DedupState raise @io.IoError {
+  let seen = load_dedup_locked(dir, log)
+  let size = @backend_native.file_size(dir + "/" + DEDUP_FILE)
+  {
+    seen,
+    file_pos: if size < 0 {
+      0
+    } else {
+      size
+    },
+    scan_from: log.next_offset(),
+  }
+}
+
+///|
+/// Load the full dedup state in its own write transaction.
+fn load_dedup_state(dir : String) -> DedupState raise @io.IoError {
   run_locked(dir, true, () => {
     let log = open_log(dir)
-    let seen = load_dedup_locked(dir, log)
+    let state = load_dedup_state_locked(dir, log)
     close_log(log)
-    seen
+    state
   })
+}
+
+///|
+/// Fold in IDs written since the last window by another process. The log tail
+/// is scanned first: a writer may have landed records but crashed before its
+/// DEDUP rows, and a long-lived peer must still recognize those IDs. The
+/// sidecar tail is then consumed. Called inside the directory write lock.
+fn dedup_refresh(state : DedupState, dir : String, log : CliLog) -> Unit {
+  let next = log.next_offset()
+  // A compact/purge renumbered the offset space below our cursor: fold from
+  // the new head instead of scanning an empty range.
+  if state.scan_from > next {
+    state.scan_from = 0
+  }
+  if state.scan_from < next {
+    // Only advance the cursor when the whole tail decoded: a read error must
+    // leave the range for the next refresh instead of skipping IDs.
+    let scanned = try {
+      log.for_each_while(state.scan_from, next, rec => {
+        match dedup_uid_of_value(rec.value) {
+          Some(uid) => state.seen.set(uid, true)
+          None => ()
+        }
+        true
+      })
+      true
+    } catch {
+      _ => false
+    }
+    if scanned {
+      state.scan_from = next
+    }
+  }
+  let path = dir + "/" + DEDUP_FILE
+  let size = @backend_native.file_size(path)
+  let mut from = state.file_pos
+  if size >= 0 && size < from {
+    // The sidecar was deleted/rebuilt smaller (compact/purge clears it when
+    // it renumbers offsets): reread both tails from the head so the compacted
+    // offset space cannot hide an ID.
+    from = 0
+    state.scan_from = 0
+  }
+  let mut consumed = true
+  if size > from {
+    let want = size - from
+    let data = read_from(path, from)
+    let (rows, _) = split_complete_lines(data, false)
+    for row in rows {
+      let mut tab = -1
+      let mut i = 0
+      while i < row.length() {
+        if row.at(i).to_int() == 9 {
+          tab = i
+          break
+        }
+        i = i + 1
+      }
+      if tab > 0 {
+        let uid = @core.slice(row, tab + 1, row.length())
+        // A crash-truncated append can glue rows together; a valid uid
+        // never contains a tab (dedup_uid_ok enforces that).
+        if dedup_uid_ok(uid) {
+          state.seen.set(uid, true)
+        }
+      }
+    }
+    // A short read leaves the sidecar position behind so the missing rows
+    // are retried instead of silently skipped.
+    if data.length().to_int64() != want {
+      consumed = false
+    }
+  }
+  if consumed {
+    state.file_pos = if size < 0 { 0 } else { size }
+  }
+}
+
+///|
+/// Record this process's own window so the next refresh only consumes peers'
+/// additions: the IDs it wrote are already in `seen`, and the sidecar rows it
+/// just appended do not need to be parsed again.
+fn dedup_note_own_write(
+  state : DedupState,
+  dir : String,
+  next_offset : UInt64,
+) -> Unit {
+  state.scan_from = next_offset
+  let size = @backend_native.file_size(dir + "/" + DEDUP_FILE)
+  state.file_pos = if size < 0 { 0 } else { size }
 }
 
 ///|
@@ -6993,7 +7163,7 @@ fn ingest_lines(
   dir : String,
   lines : Array[Bytes],
   opts : IngestOptions,
-  dedup : @hashmap.HashMap[Bytes, Bool]?,
+  dedup : DedupState?,
   skip_sampling : Bool,
 ) -> (Int32, Int32, Int32, Int32, Int32) raise @io.IoError {
   let ts_base = now_ms()
@@ -7053,6 +7223,13 @@ fn ingest_lines(
         None => ()
       }
       let log = open_log_sync(dir, opts.partition_ms, opts.sync)
+      // 1.4 cross-process dedup: fold in IDs another writer (a CLI ingest or
+      // the HTTP gateway) landed since our previous window, so a duplicate
+      // delivered to a different process is still recognized.
+      match dedup {
+        Some(d) => dedup_refresh(d, dir, log)
+        None => ()
+      }
       let mut j = i
       while j < window_end {
         // Keep the --batch durability boundary (fsync per batch) while the
@@ -7133,7 +7310,7 @@ fn ingest_lines(
             None => None
           }
           let duplicate = match (dedup, uid) {
-            (Some(seen), Some(u)) => seen.contains(u)
+            (Some(d), Some(u)) => d.seen.contains(u)
             _ => false
           }
           if !keep {
@@ -7176,8 +7353,8 @@ fn ingest_lines(
               window_bytes = window_bytes + (k.length() + v.length()).to_int64()
               window_charge.push((k, (k.length() + v.length()).to_int64()))
               match (dedup, uid) {
-                (Some(seen), Some(u)) => {
-                  seen.set(u, true)
+                (Some(d), Some(u)) => {
+                  d.seen.set(u, true)
                   window_dedup.push((off, u))
                 }
                 _ => ()
@@ -7189,8 +7366,13 @@ fn ingest_lines(
         log.flush()
       }
       @backend_native.flush_meta(dir, log)
+      let next = log.next_offset()
       close_log(log)
       dedup_append_entries(dir, window_dedup)
+      match dedup {
+        Some(d) => dedup_note_own_write(d, dir, next)
+        None => ()
+      }
       quota_record_write(dir, rule, window_bytes)
       quota_charge_storage_keys(dir, window_charge)
     })
@@ -7413,7 +7595,7 @@ fn cmd_ingest_fifo(
     None => ()
   }
   let dedup = match opts.dedup_field_bytes {
-    Some(_) => Some(load_dedup(dir))
+    Some(_) => Some(load_dedup_state(dir))
     None => None
   }
   let mut total = 0
@@ -7628,9 +7810,10 @@ struct HttpQueue {
   // and fell back to the drain time (surfaced via /stats and the final
   // summary, so cross-timezone ordering breakage is visible).
   mut ts_fallback : Int64
-  // Unique-ID dedup set (built once at startup when --dedup-field is set);
-  // the drain skips records whose ID was already written.
-  dedup : @hashmap.HashMap[Bytes, Bool]?
+  // Unique-ID dedup state (loaded at startup when --dedup-field is set and
+  // refreshed from the log/DEDUP tails before every drain window, so IDs a CLI
+  // ingest wrote meanwhile are recognized too); the drain skips repeats.
+  dedup : DedupState?
   opts : IngestOptions
   // 6.2 per-tenant write/storage quota policy, loaded once at startup.
   quota_rules : Array[@core.QuotaRule]
@@ -8581,7 +8764,7 @@ fn cmd_http(
     ")",
   )
   let dedup = match opts.dedup_field_bytes {
-    Some(_) => Some(load_dedup(dir))
+    Some(_) => Some(load_dedup_state(dir))
     None => None
   }
   let q : HttpQueue = {

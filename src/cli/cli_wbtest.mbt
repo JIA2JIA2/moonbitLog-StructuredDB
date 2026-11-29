@@ -903,3 +903,35 @@ test "backlog threshold and byte alert scaling stay reachable (1.3)" {
   assert_eq(scaled_alert_bytes(100, 50000, 100000), 50)
   assert_eq(scaled_alert_bytes(1, 1, 2), 0)
 }
+
+///|
+test "dedup state picks up peer writes between windows (1.4)" {
+  let dir = "/tmp/moonlog-wbtest-dedup-refresh"
+  remove_tree(dir)
+  ignore(@backend_native.ensure_dir(dir))
+  let log = @backend_native.open_log_dir(dir, 200)
+  ignore(log.append(b"k", b"v __uid=old", 1000L))
+  log.flush()
+  @backend_native.flush_meta(dir, log)
+  close_log(log)
+  let state = load_dedup_state(dir)
+  assert_true(state.seen.contains(b"old"))
+  // A peer lands a record (and its sidecar row) after our state was built.
+  let log2 = @backend_native.open_log_dir(dir, 200)
+  ignore(log2.append(b"k2", b"v __uid=peer", 1001L))
+  log2.flush()
+  @backend_native.flush_meta(dir, log2)
+  close_log(log2)
+  dedup_append_entries(dir, [(1, b"peer")])
+  let log3 = open_log(dir)
+  dedup_refresh(state, dir, log3)
+  close_log(log3)
+  assert_true(state.seen.contains(b"peer"))
+  // A sidecar-only row (compacted history) is consumed by the same refresh.
+  dedup_append_entries(dir, [(7, b"only-sidecar")])
+  let log4 = open_log(dir)
+  dedup_refresh(state, dir, log4)
+  close_log(log4)
+  assert_true(state.seen.contains(b"only-sidecar"))
+  remove_tree(dir)
+}
