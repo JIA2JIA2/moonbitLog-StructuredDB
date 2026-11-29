@@ -6622,7 +6622,11 @@ fn cmd_ingest(
   } else {
     ""
   }
-  let sampled_note = if sampled_out > 0 {
+  let sampled_note = if sampled_out > 0 || opts.sampling is Some(_) {
+    // Show the rate's observed keep percentage whenever sampling is configured,
+    // even when this run dropped nothing: that is how an explicit
+    // `--sample-rate 100` (or a run that happened to keep every line) is
+    // verified as actually in force.
     " (" +
     sampled_out.to_string() +
     " sampled out, rate keep " +
@@ -7510,10 +7514,15 @@ fn parse_sampling_config(
       None => ""
     },
   )
-  if min_level < 0 &&
-    rate >= 100 &&
-    include_bytes.length() == 0 &&
-    exclude_bytes.length() == 0 {
+  // An explicitly configured `--sample-rate 100` is a real sampling rule (keep
+  // everything): returning None made /stats print `sampling:null`, so the
+  // operator could not verify the configured rate was in force. Only a truly
+  // flag-less run keeps the zero-overhead path.
+  let explicit = min_level_str is Some(_) ||
+    sample_rate_str is Some(_) ||
+    include_str is Some(_) ||
+    exclude_str is Some(_)
+  if !explicit {
     return None
   }
   Some({
@@ -8017,7 +8026,12 @@ pub fn actual_sample_rate_pct(written : Int64, sampled : Int64) -> Int64 {
 fn actual_rate_keep_pct(kept : Int64, rate_dropped : Int64) -> Int64 {
   let total = kept + rate_dropped
   if total <= (0 : Int64) {
-    (0 : Int64)
+    // No line reached the rate decision (everything was filtered by level or
+    // include/exclude) or nothing arrived yet: report full retention for the
+    // rate dimension. Returning 0 made a `--sample-rate 50` run whose lines
+    // were all below level look like "the rate dropped everything", the exact
+    // misreading this observability field exists to prevent.
+    (100 : Int64)
   } else {
     kept * (100 : Int64) / total
   }

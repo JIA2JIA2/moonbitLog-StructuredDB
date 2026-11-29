@@ -291,12 +291,14 @@ fn level_rank_span(raw : Bytes, start : Int32, end : Int32) -> Int32 {
 ///|
 /// Number of level-field aliases consulted when `--level-field` is not given
 /// explicitly.
-const LEVEL_ALIAS_COUNT : Int32 = 6
+const LEVEL_ALIAS_COUNT : Int32 = 7
 
 ///|
 /// Level field spellings SDKs actually emit (OTel and common structured
 /// loggers); flattened JSON paths such as `log.level` match by their trailing
-/// segment too.
+/// segment too. `severity_number` is the OTel numeric field (1-24), which
+/// `level_rank` maps into the same bands as the words — without the alias a
+/// `--min-level` filter silently kept every numeric-severity record.
 fn level_field_alias(i : Int32) -> Bytes {
   match i {
     0 => b"level"
@@ -305,6 +307,7 @@ fn level_field_alias(i : Int32) -> Bytes {
     3 => b"severity_text"
     4 => b"loglevel"
     5 => b"log.level"
+    6 => b"severity_number"
     _ => b""
   }
 }

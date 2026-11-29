@@ -25,7 +25,7 @@
 - **缓冲与背压**：HTTP 入站有界队列（行容量 + 可选 `--queue-bytes` 字节预算），入队返回 202、满返回 429 + Retry-After、单请求超行容量或字节预算返回 413（提示拆分，避免永远重试的 429）；积压告警 `WARN/RESOLVED` 同时按行阈值与字节阈值触发（阈值随队列容量缩放，超出容量的显式阈值自动收敛到容量-1，满队列必有告警）；drain 失败的批次留在队头重试（已 202 的数据不丢），单次 `ERROR`/`RESOLVED` 与 `/stats` 的 `drain_errors` 可观测；单个请求失败回 500 不杀服务；SIGTERM 有界 drain（10s），仍有未落盘数据时打印 `UNPERSISTED` 并 exit 1。
 - **吞吐**：`append_batch` 是一个批量提交——`Always`/`Batch` 都只在批末 fsync 一次（单条 `append` 保持逐条持久化语义），配合 `--batch` 分批；记录 CRC 改为 8 字节切片查表；`bench-write` 两阶段校验无丢失，QPS 只计写入路径、最终 flush 单列，`--target-qps N` 可直接做吞吐验收（未达标 exit 1）。
 - **幂等与重放**：`--idempotent` 内容等值去重；`--dedup-id`/`--dedup-field` 显式唯一 ID（长驻 HTTP/agent 每个窗口增量刷新日志尾部与 `DEDUP` 尾部，跨进程也能看到对方写入的 ID，重复投递不会因“启动时加载一次”而重写）；`X-Batch-Id`/`--batch-id` 整批去重，批次按角色命名空间隔离，且只在整批数据真正落盘后确认（202 后崩溃/未 drain 的重放会重新入库而不是被误跳过；在途重复直接返回 duplicate，不重复入队）。状态存于 `DEDUP`/`BATCHES`，随备份迁移；`compact`/`compact-expired`/`purge` 重排 offset 时会清空 `DEDUP`（其行内 offset 已失效），下次从 value 内嵌的 `__uid=` 全量重建，崩溃截断的半行被忽略；BATCHES 无内嵌副本（删除即批次历史丢失）。
-- **源头采样**：`--min-level`（级别词/字段名/值均大小写不敏感；自动识别 `level`/`severity`/`severity_text`/`lvl`/`loglevel` 与嵌套 `log.level`，纯文本识别行首 `ERROR`/`[WARN]`/`INFO:` 及时间戳后 token）、`--sample-rate`（FNV-1a 确定性）、`--include`/`--exclude`；采样在入站执行一次；`/stats` 的 `sampling` 块同时给出总保留率与 `--sample-rate` 的实际生效率（`rate_dropped`/`rate_keep_pct`）。
+- **源头采样**：`--min-level`（级别词/字段名/值均大小写不敏感；自动识别 `level`/`severity`/`severity_text`/`severity_number`（OTel 数字 1-24）/`lvl`/`loglevel` 与嵌套 `log.level`，纯文本识别行首 `ERROR`/`[WARN]`/`INFO:` 及时间戳后 token）、`--sample-rate`（FNV-1a 确定性）、`--include`/`--exclude`；采样在入站执行一次；显式 `--sample-rate 100` 也会出现在 `/stats` 的 `sampling` 块中（不再显示 `null`），该块同时给出总保留率与 `--sample-rate` 的实际生效率（`rate_dropped`/`rate_keep_pct`；没有行到达比例决策时 `rate_keep_pct=100`，避免把级别过滤误报成采样丢弃）。
 
 ### 解析与规范化（2.x）
 

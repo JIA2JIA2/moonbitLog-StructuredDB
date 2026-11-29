@@ -342,6 +342,13 @@ test "sampling_allows auto-detects level aliases, nested fields and heads" {
     let debug_fields : Array[(Bytes, Bytes)] = [(alias, b"DEBUG")]
     assert_true(!@core.sampling_allows(b"{}", debug_fields, cfg))
   }
+  // OTel numeric severity field: 17 is error (kept at min warn), 10 is info
+  // (dropped). Without the `severity_number` alias every numeric-severity
+  // record silently passed the level filter.
+  let sev_err : Array[(Bytes, Bytes)] = [(b"severity_number", b"17")]
+  assert_true(@core.sampling_allows(b"{}", sev_err, cfg))
+  let sev_info : Array[(Bytes, Bytes)] = [(b"severity_number", b"10")]
+  assert_true(!@core.sampling_allows(b"{}", sev_info, cfg))
   // Flattened JSON nest: `log.level`.
   let nested_debug : Array[(Bytes, Bytes)] = [(b"log.level", b"DEBUG")]
   assert_true(!@core.sampling_allows(b"{}", nested_debug, cfg))

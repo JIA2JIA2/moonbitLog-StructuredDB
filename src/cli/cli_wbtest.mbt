@@ -935,3 +935,55 @@ test "dedup state picks up peer writes between windows (1.4)" {
   assert_true(state.seen.contains(b"only-sidecar"))
   remove_tree(dir)
 }
+
+///|
+test "explicit 100% sampling is observable and rate keep stays meaningful (1.5)" {
+  // No sampling flag at all keeps the zero-overhead path.
+  let none_cfg = parse_sampling_config(
+    (None : String?),
+    (None : String?),
+    (None : String?),
+    (None : String?),
+    (None : String?),
+  ) catch {
+    _ => panic()
+  }
+  match none_cfg {
+    None => ()
+    Some(_) => panic()
+  }
+  // An explicit --sample-rate 100 is a real configuration (keep everything),
+  // not "no sampling": /stats must be able to show it.
+  let cfg100 = parse_sampling_config(
+    (None : String?),
+    (None : String?),
+    Some("100"),
+    (None : String?),
+    (None : String?),
+  ) catch {
+    _ => panic()
+  }
+  match cfg100 {
+    Some(c) => assert_eq(c.sample_rate, 100)
+    None => panic()
+  }
+  // Explicit 0 is valid and means drop everything.
+  let cfg0 = parse_sampling_config(
+    (None : String?),
+    (None : String?),
+    Some("0"),
+    (None : String?),
+    (None : String?),
+  ) catch {
+    _ => panic()
+  }
+  match cfg0 {
+    Some(c) => assert_eq(c.sample_rate, 0)
+    None => panic()
+  }
+  // When every line was filtered by level/rule, the rate did not drop any:
+  // report 100%, not the misleading 0% that looked like the configured rate.
+  assert_eq(actual_rate_keep_pct(0, 0), 100)
+  assert_eq(actual_rate_keep_pct(5, 5), 50)
+  assert_eq(actual_rate_keep_pct(0, 2), 0)
+}
