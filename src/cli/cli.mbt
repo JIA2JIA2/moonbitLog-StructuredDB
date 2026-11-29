@@ -523,7 +523,21 @@ fn min_cursor_guard(dir : String) -> UInt64? {
   let positions = @backend_native.list_cursor_positions(dir) catch { _ => [] }
   let mut min : UInt64? = (None : UInt64?)
   for pair in positions {
-    let (_name, pos) = pair
+    let (name, pos) = pair
+    // Ingest resumable-file positions live in CURSOR.ingest-<path> (or an
+    // explicit --cursor name). They are source byte offsets, not log offsets:
+    // treating one as a consumer guard pinned old segments and made TTL drop
+    // only the first segment (a 10MB source position vs ~100k log offsets kept
+    // 92k expired records alive). Skip the default ingest names and cursor
+    // blobs carrying a source-tail suffix (`save_named_cursor_tail` appends
+    // it; consumer cursors are the bare 16-byte position).
+    if name.has_prefix("ingest-") {
+      continue
+    }
+    if name.length() > 0 &&
+      @backend_native.file_size(dir + "/CURSOR." + name) > 16 {
+      continue
+    }
     match min {
       Some(m) => if pos < m { min = Some(pos) }
       None => min = Some(pos)
@@ -1129,8 +1143,13 @@ fn open_log_sync(
 }
 
 ///|
-fn open_log(dir : String, partition~ : Int64 = 0) -> CliLog raise @io.IoError {
-  open_log_sync(dir, partition, desired_sync())
+/// Open the log for a command. A negative `partition` means "not specified":
+/// the persisted PARTITION policy applies, so every writer that does not pass
+/// `--partition` (delete, put-if, import, recover, ...) rolls time buckets
+/// exactly like put/ingest. Passing 0 explicitly still disables partitioning.
+fn open_log(dir : String, partition~ : Int64 = -1L) -> CliLog raise @io.IoError {
+  let p = if partition < 0 { load_partition_policy(dir) } else { partition }
+  open_log_sync(dir, p, desired_sync())
 }
 
 ///|

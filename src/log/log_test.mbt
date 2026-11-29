@@ -1724,3 +1724,31 @@ test "time partition restores the active bucket after recover" {
   assert_eq(log2.segment_count(), 2)
   assert_eq(log2.count(), 4)
 }
+
+///|
+test "default TTL expires by segment time bounds without a full scan (3.1)" {
+  let log : @log.Log[@backend_mem.MemLog, @backend_mem.MemLog] = @log.Log::new(
+    (1_000_000 : Int64),
+    base => mem_segment(base),
+    partition_ms=3_600_000,
+  )
+  // One whole old hour bucket, then one current bucket.
+  for i = 0; i < 3; i = i + 1 {
+    ignore(log.append(b"old", b"v", (1_000 : Int64)) catch { _ => panic() })
+  }
+  let now = 1_795_989_600_000L
+  for i = 0; i < 2; i = i + 1 {
+    ignore(log.append(b"new", b"v", now) catch { _ => panic() })
+  }
+  assert_eq(log.segment_count(), 2)
+  let policy : @core.TtlPolicy = { default_days: 1, rules: [], }
+  let (dropped, expired) = log.expire_by_policy(now, policy, on_drop=seg => {
+    ignore(seg)
+  }) catch {
+    _ => panic()
+  }
+  assert_eq(dropped, 1)
+  assert_eq(expired, 3)
+  assert_eq(log.segment_count(), 1)
+  assert_eq(log.count(), 2)
+}

@@ -987,3 +987,42 @@ test "explicit 100% sampling is observable and rate keep stays meaningful (1.5)"
   assert_eq(actual_rate_keep_pct(5, 5), 50)
   assert_eq(actual_rate_keep_pct(0, 2), 0)
 }
+
+///|
+test "min_cursor_guard ignores ingest source positions (3.1)" {
+  let dir = "/tmp/moonlog-wbtest-cursor-guard"
+  remove_tree(dir)
+  ignore(@backend_native.ensure_dir(dir))
+  assert_eq(min_cursor_guard(dir), (None : UInt64?))
+  // Ingest stores its resumable source byte offset in CURSOR.ingest-*.
+  @backend_native.save_named_cursor(
+    dir,
+    "ingest-%2Ftmp%2Fsrc.log",
+    (10_000_000 : UInt64),
+  ) catch {
+    _ => panic()
+  }
+  assert_eq(min_cursor_guard(dir), (None : UInt64?))
+  // A real consumer cursor still protects its segment range.
+  @backend_native.save_named_cursor(dir, "consumer-a", (7 : UInt64)) catch {
+    _ => panic()
+  }
+  assert_eq(min_cursor_guard(dir), Some((7 : UInt64)))
+  // An explicit ingest --cursor name is distinguishable by its source-tail
+  // suffix (consumer cursors are the bare 16-byte position).
+  @backend_native.save_named_cursor_tail(
+    dir,
+    "custom-source",
+    (9_000_000 : UInt64),
+    b"tail",
+  ) catch {
+    _ => panic()
+  }
+  assert_eq(min_cursor_guard(dir), Some((7 : UInt64)))
+  // The default consumer cursor participates too.
+  @backend_native.save_cursor(dir, (5 : UInt64)) catch {
+    _ => panic()
+  }
+  assert_eq(min_cursor_guard(dir), Some((5 : UInt64)))
+  remove_tree(dir)
+}

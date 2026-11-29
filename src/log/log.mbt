@@ -629,8 +629,34 @@ pub fn[W, R : @io.LogReader] Log::expire_by_policy(
   let n = self.segments.length()
   for i = 0; i < n; i = i + 1 {
     let seg = self.segments[i]
+    let default_only = policy.rules.length() == 0 && policy.default_days >= 0
     if seg.record_count == 0 || self.segment_guarded(seg) {
       keep.push(seg)
+    } else if default_only && seg.has_time_range() {
+      // Default-only retention (the common TTL shape) needs no per-record
+      // pass: segment max_ts proves the whole segment expired, min_ts proves
+      // none did. Only the one boundary segment is scanned for its
+      // expired-record count. This keeps the maintenance write lock short on
+      // large stores (old segments used to be fully scanned before deletion).
+      let span = policy.default_days * (86400000 : Int64)
+      if seg.max_timestamp() + span <= now {
+        dropped = dropped + 1
+        expired_seen = expired_seen + seg.record_count
+        if apply {
+          on_drop(seg)
+        } else {
+          keep.push(seg)
+        }
+      } else if seg.min_timestamp() + span > now {
+        keep.push(seg)
+      } else {
+        seg.for_each(seg.base_offset, seg.next_offset, rec => {
+          if rec.timestamp + span <= now {
+            expired_seen = expired_seen + 1
+          }
+        })
+        keep.push(seg)
+      }
     } else {
       let mut all_expired = true
       seg.for_each(seg.base_offset, seg.next_offset, rec => {
