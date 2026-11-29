@@ -539,3 +539,102 @@ test "cross-service joint filter hits OTel shapes" {
     ),
   )
 }
+
+///|
+test "schema normalizes log4j numeric levels and the loglevel field (2.2)" {
+  let debug = @core.schema_from_fields(
+    @core.parse_kv_pairs(b"level=10 service=a"),
+    (0 : Int64),
+  )
+  match debug.level {
+    Some(l) => assert_eq(l, b"debug")
+    None => panic()
+  }
+  let warn = @core.schema_from_fields(
+    @core.parse_kv_pairs(b"level=30 service=a"),
+    (0 : Int64),
+  )
+  match warn.level {
+    Some(l) => assert_eq(l, b"warn")
+    None => panic()
+  }
+  let error = @core.schema_from_fields(
+    @core.parse_kv_pairs(b"level=40 service=a"),
+    (0 : Int64),
+  )
+  match error.level {
+    Some(l) => assert_eq(l, b"error")
+    None => panic()
+  }
+  let fatal = @core.schema_from_fields(
+    @core.parse_kv_pairs(b"level=50 service=a"),
+    (0 : Int64),
+  )
+  match fatal.level {
+    Some(l) => assert_eq(l, b"fatal")
+    None => panic()
+  }
+  // log4j/logback field spelling.
+  let loglevel = @core.schema_from_fields(
+    @core.parse_kv_pairs(b"loglevel=WARN service=a"),
+    (0 : Int64),
+  )
+  match loglevel.level {
+    Some(l) => assert_eq(l, b"WARN")
+    None => panic()
+  }
+  // OTel number on its own field keeps the OTel scale (10 = info), not the
+  // colliding log4j scale (10 = debug).
+  let otel = @core.schema_from_fields(
+    @core.parse_kv_pairs(b"severity_number=10 service=a"),
+    (0 : Int64),
+  )
+  match otel.level {
+    Some(l) => assert_eq(l, b"info")
+    None => panic()
+  }
+  // The index column builder resolves the same way from the field name.
+  assert_eq(@core.level_word_for_field(b"level", b"40"), Some(b"error"))
+  assert_eq(
+    @core.level_word_for_field(b"severity_number", b"10"),
+    Some(b"info"),
+  )
+}
+
+///|
+test "schema aliases cover event time, server, component and content (2.2)" {
+  let fields = @core.parse_kv_pairs(
+    b"created_at=1720000000123 server=s1 component=svcX content=hello",
+  )
+  let f = @core.schema_from_fields(fields, (0 : Int64))
+  match f.ts {
+    Some(t) => assert_eq(t, (1720000000123 : Int64))
+    None => panic()
+  }
+  match f.host {
+    Some(h) => assert_eq(h, b"s1")
+    None => panic()
+  }
+  match f.service {
+    Some(s) => assert_eq(s, b"svcX")
+    None => panic()
+  }
+  match f.message {
+    Some(m) => assert_eq(m, b"hello")
+    None => panic()
+  }
+  let ev = @core.schema_from_fields(
+    @core.parse_kv_pairs(b"eventTime=1720000000456"),
+    (0 : Int64),
+  )
+  match ev.ts {
+    Some(t) => assert_eq(t, (1720000000456 : Int64))
+    None => panic()
+  }
+  assert_eq(@core.canonical_field(b"loglevel"), 1)
+  assert_eq(@core.canonical_field(b"eventTime"), 0)
+  assert_eq(@core.canonical_field(b"created_at"), 0)
+  assert_eq(@core.canonical_field(b"component"), 2)
+  assert_eq(@core.canonical_field(b"server"), 3)
+  assert_eq(@core.canonical_field(b"content"), 5)
+}

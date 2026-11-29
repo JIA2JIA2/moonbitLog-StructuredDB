@@ -140,7 +140,15 @@ fn inv_add_field(
 ) -> Unit {
   let slot = @core.canonical_field(name)
   let (nb, vb) = if slot == 1 {
-    (b"level", inv_lower_bytes(value))
+    // Match schema_from_fields: a numeric spelling on its own scale becomes the
+    // level word (severity_number 1-24 = OTel, other level fields = log4j
+    // decades). Without this `--indexed --level error` skipped a `level=40`
+    // segment while the plain query matched it.
+    let word = match @core.level_word_for_field(name, value) {
+      Some(w) => w
+      None => inv_lower_bytes(value)
+    }
+    (b"level", word)
   } else if slot == 2 {
     (b"service", inv_lower_bytes(value))
   } else if slot == 3 {

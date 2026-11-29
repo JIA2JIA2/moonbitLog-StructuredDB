@@ -51,7 +51,8 @@ pub fn canonical_field(name : Bytes) -> Int32 {
 /// Event-time field spellings (2.2/2.3): OTel `timeUnixNano` and journald
 /// `__REALTIME_TIMESTAMP` carry the event time like `ts`/`@timestamp`.
 let ts_names : Array[Bytes] = [
-  b"ts", b"timestamp", b"time", b"timeunixnano", b"realtimetimestamp",
+  b"ts", b"timestamp", b"time", b"timeunixnano", b"realtimetimestamp", b"eventtime",
+  b"createdat",
 ]
 
 ///|
@@ -66,17 +67,21 @@ let observed_ts_names : Array[Bytes] = [b"observedtimeunixnano"]
 /// OTel 1-24 rank, so it only feeds the schema normalization rounds below.
 let canonical_ts_names : Array[Bytes] = [
   b"ts", b"timestamp", b"time", b"timeunixnano", b"realtimetimestamp", b"observedtimeunixnano",
+  b"eventtime", b"createdat",
 ]
 
 ///|
 let canonical_level_names : Array[Bytes] = [
-  b"level", b"severity", b"severitytext", b"severitynumber", b"lvl",
+  b"level", b"severity", b"severitytext", b"severitynumber", b"lvl", b"loglevel",
 ]
 
 ///|
 /// Level round 1: word forms always win, whatever the field order.
+/// `loglevel` is the log4j/logback spelling; without it a service emitting
+/// `loglevel=ERROR` contributed no level, so `--level error` could not join it
+/// with services using `level`.
 let level_word_names : Array[Bytes] = [
-  b"level", b"severity", b"severitytext", b"lvl",
+  b"level", b"severity", b"severitytext", b"lvl", b"loglevel",
 ]
 
 ///|
@@ -91,17 +96,20 @@ let priority_names : Array[Bytes] = [b"priority"]
 ///|
 let service_names : Array[Bytes] = [
   b"service", b"servicename", b"app", b"application", b"svc", b"syslogidentifier",
+  b"component",
 ]
 
 ///|
-let host_names : Array[Bytes] = [b"host", b"hostname", b"node"]
+let host_names : Array[Bytes] = [
+  b"host", b"hostname", b"servername", b"node", b"server", b"machine",
+]
 
 ///|
 let trace_names : Array[Bytes] = [b"traceid", b"trace"]
 
 ///|
 let message_names : Array[Bytes] = [
-  b"message", b"msg", b"log", b"body", b"bodystringvalue",
+  b"message", b"msg", b"log", b"body", b"bodystringvalue", b"text", b"content",
 ]
 
 ///|
@@ -243,6 +251,50 @@ fn level_word_from_number(v : Bytes) -> Bytes? {
 }
 
 ///|
+/// log4j/logback/Python numeric levels (10 DEBUG, 20 INFO, 30 WARN, 40 ERROR,
+/// 50/60 FATAL). A service emitting `level=40` otherwise stored `level=40` and
+/// could not be joined with `level=ERROR` under `--level error`. Only exact
+/// decade spellings are mapped, so an OTel number in a plain `level` field
+/// (1-24) stays literal instead of being reinterpreted on a colliding scale.
+fn level_word_from_log4j(v : Bytes) -> Bytes? {
+  if v.length() != 2 {
+    return None
+  }
+  let c0 = v.at(0).to_int()
+  let c1 = v.at(1).to_int()
+  if c1 != 48 || c0 < 49 || c0 > 54 {
+    return None
+  }
+  let word = if c0 == 49 {
+    b"debug"
+  } else if c0 == 50 {
+    b"info"
+  } else if c0 == 51 {
+    b"warn"
+  } else if c0 == 52 {
+    b"error"
+  } else {
+    b"fatal"
+  }
+  Some(word)
+}
+
+///|
+/// Level word implied by one parsed field, for the index field-column builder.
+/// The numeric spelling is normalized only on the scale its field name uses
+/// (`severity_number` = OTel 1-24, other level fields = log4j decades), so the
+/// column agrees with `schema_from_fields` (a `severity_number=10` record is
+/// info, not log4j debug).
+pub fn level_word_for_field(name : Bytes, value : Bytes) -> Bytes? {
+  let s = squash_field_name(name)
+  if s == b"severitynumber" {
+    level_word_from_number(value)
+  } else {
+    level_word_from_log4j(value)
+  }
+}
+
+///|
 /// Syslog/journald PRIORITY (0-7) mapped to the same word form: 0-2
 /// (emerg/alert/crit) → fatal, 3 (err) → error, 4 (warning) → warn,
 /// 5-6 (notice/info) → info, 7 → debug. Public so the field-column builder
@@ -294,7 +346,14 @@ pub fn schema_from_fields(
       }
   }
   let level_opt : Bytes? = match find_value(fields, level_word_names) {
-    Some(v) => Some(v)
+    Some(v) =>
+      // A word field may still carry a log4j/Python decade (`level=40`):
+      // normalize it to the same word form `level=ERROR` uses. Non-decade
+      // values (including OTel numbers in a plain `level` field) stay literal.
+      match level_word_from_log4j(v) {
+        Some(w) => Some(w)
+        None => Some(v)
+      }
     None =>
       match find_value(fields, level_number_names) {
         Some(v) => level_word_from_number(v)
