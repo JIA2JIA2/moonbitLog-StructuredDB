@@ -82,17 +82,25 @@ pub fn[W, R] Log::new(
 ///|
 /// Assemble a log from already-opened, already-recovered segments in
 /// increasing `base_offset` order. The next offset continues from the last
-/// segment so that subsequent appends remain contiguous.
+/// segment so that subsequent appends remain contiguous. `next_offset`
+/// carries the manifest's counter: TTL expiry can leave no segments (or an
+/// empty tail) after removing every expired record, and resetting the offset
+/// space to 0 would reuse offsets consumers and dedup rows still reference.
 pub fn[W, R : @io.LogReader] Log::recover(
   roll_size : Int64,
   make : MakeSegment[W, R],
   segments : Array[@segment.Segment[W, R]],
   sync~ : SyncPolicy = SyncPolicy::Never,
   partition_ms~ : Int64 = 0,
+  next_offset~ : UInt64? = None,
 ) -> Log[W, R] {
   let mut next : UInt64 = (0 : UInt64)
   if segments.length() > 0 {
     next = segments[segments.length() - 1].next_offset
+  }
+  match next_offset {
+    Some(m) => if m > next { next = m }
+    None => ()
   }
   // Restore the active bucket from the first record of the last segment so
   // partitioned writes keep filling the same bucket after a reopen.
@@ -105,6 +113,10 @@ pub fn[W, R : @io.LogReader] Log::recover(
       None => ()
     }
   }
+  // A committed next_offset beyond the last segment means a TTL rewrite left
+  // a gap (or no segment at all). The append path detects that gap and starts
+  // a fresh segment at `next`, so an empty segment does not need to be
+  // materialized (empty segments are skipped by directory recovery anyway).
   {
     segments,
     roll_size,
@@ -181,6 +193,7 @@ pub fn[W : @io.LogWriter, R] Log::append(
     true
   } else {
     let active = self.segments[self.segments.length() - 1]
+    (active.record_count > 0 && active.next_offset < self.next_offset) ||
     (active.record_count > 0 && active.size >= self.roll_size) ||
     (
       self.partition_ms > 0 &&
@@ -607,25 +620,83 @@ pub fn[W : @io.LogWriter, R] Log::delete_many(
 }
 
 ///|
+/// Records of `seg` that are still live under the policy at `now`, in log
+/// order. Service/level extraction runs only when a differentiated rule can
+/// match; a default-only policy uses its day count directly.
+fn[W, R : @io.LogReader] collect_live_records(
+  seg : @segment.Segment[W, R],
+  policy : @core.TtlPolicy,
+  now : Int64,
+  default_only : Bool,
+) -> Array[@core.Record] raise @io.IoError {
+  let live : Array[@core.Record] = []
+  seg.for_each(seg.base_offset, seg.next_offset, rec => {
+    let days = if default_only {
+      policy.default_days
+    } else {
+      let (level, service) = @core.ttl_record_slots(rec.value)
+      @core.ttl_days_of(policy, rec.key, level, service)
+    }
+    // A negative day count means "keep forever" (no matching rule and no
+    // default retention); quota-only policies rely on this.
+    if days < 0 || rec.timestamp + days * (86400000 : Int64) > now {
+      live.push(rec)
+    }
+  })
+  live
+}
+
+///|
+/// Locally compact one mixed segment: pack its surviving records into a fresh
+/// segment starting at the original base offset. Reusing the base keeps every
+/// later segment's offsets untouched (the packed run is shorter, so the gap
+/// before the next segment stays legal), but offsets *inside* this segment are
+/// renumbered. Callers therefore clear consumer cursors and the dedup sidecar
+/// when any segment is rewritten. One original segment yields at most one new
+/// segment, so a per-level rule that expires every other record does not
+/// explode the store into per-record segments.
+fn[W : @io.LogWriter, R] Log::rewrite_segment_live(
+  self : Log[W, R],
+  base : UInt64,
+  live : Array[@core.Record],
+) -> @segment.Segment[W, R] raise @io.IoError {
+  let rebuilt = (self.make)(base)
+  for rec in live {
+    ignore(rebuilt.append(rec.key, rec.value, rec.timestamp, kind=rec.kind))
+  }
+  rebuilt
+}
+
+///|
 /// Differentiated-TTL expiry (3.4): evaluate every record's effective
-/// retention days from the policy (the service scope matches the record key,
-/// the level scope matches the parsed `level` field; the stricter one wins
-/// when both hit, the default otherwise) and drop segments in which **every**
-/// record has expired. Segments with any live record are kept as a whole —
-/// reclamation granularity is the segment, so pair with `--partition day`
-/// to cluster same-day/same-service data into reclaimable runs. With
-/// `apply=false` (dry-run) nothing is dropped and only the plan is counted.
-/// Returns (dropped_segments, expired_records_seen).
-pub fn[W, R : @io.LogReader] Log::expire_by_policy(
+/// retention days from the policy (the service scope matches the record key
+/// or service field, the level scope matches the parsed `level` field; the
+/// stricter one wins when both hit, the default otherwise). Fully expired
+/// segments are dropped. A mixed segment is locally compacted: its surviving
+/// records are packed into one segment at the original base offset, so the
+/// expired bytes really leave the disk instead of staying readable until the
+/// whole segment ages out and later segments keep their offsets. Offsets
+/// inside a rewritten segment are renumbered, so the caller clears consumer
+/// cursors and the dedup sidecar when `offsets_renumbered` is true.
+/// `next_offset` is preserved; Log::append detects a gap and starts the next
+/// segment there. Guarded segments (unread consumer data) are never touched.
+/// With `apply=false` (dry-run) nothing is modified and only the plan is
+/// counted.
+/// Returns (dropped_segments, expired_records_seen, segments_rewritten,
+/// offsets_renumbered).
+pub fn[W : @io.LogWriter, R : @io.LogReader] Log::expire_by_policy(
   self : Log[W, R],
   now : Int64,
   policy : @core.TtlPolicy,
   apply~ : Bool = true,
   on_drop~ : (@segment.Segment[W, R]) -> Unit,
-) -> (Int32, Int32) raise @io.IoError {
+) -> (Int32, Int32, Int32, Bool) raise @io.IoError {
   let keep : Array[@segment.Segment[W, R]] = []
   let mut dropped : Int32 = 0
   let mut expired_seen : Int32 = 0
+  let mut rewritten : Int32 = 0
+  let mut renumbered = false
+  let mut changed = false
   let n = self.segments.length()
   for i = 0; i < n; i = i + 1 {
     let seg = self.segments[i]
@@ -634,65 +705,81 @@ pub fn[W, R : @io.LogReader] Log::expire_by_policy(
       keep.push(seg)
     } else if default_only && seg.has_time_range() {
       // Default-only retention (the common TTL shape) needs no per-record
-      // pass: segment max_ts proves the whole segment expired, min_ts proves
-      // none did. Only the one boundary segment is scanned for its
-      // expired-record count. This keeps the maintenance write lock short on
-      // large stores (old segments used to be fully scanned before deletion).
+      // pass for a whole segment: max_ts proves every record expired, min_ts
+      // proves none did. The one boundary segment falls through to the
+      // rewrite path so its expired prefix/suffix is physically removed.
       let span = policy.default_days * (86400000 : Int64)
       if seg.max_timestamp() + span <= now {
         dropped = dropped + 1
         expired_seen = expired_seen + seg.record_count
         if apply {
           on_drop(seg)
+          changed = true
         } else {
           keep.push(seg)
         }
       } else if seg.min_timestamp() + span > now {
         keep.push(seg)
       } else {
-        seg.for_each(seg.base_offset, seg.next_offset, rec => {
-          if rec.timestamp + span <= now {
-            expired_seen = expired_seen + 1
+        let live = collect_live_records(seg, policy, now, default_only)
+        let seg_expired = seg.record_count - live.length()
+        expired_seen = expired_seen + seg_expired
+        if seg_expired == 0 {
+          keep.push(seg)
+        } else if !apply {
+          keep.push(seg)
+        } else {
+          on_drop(seg)
+          changed = true
+          rewritten = rewritten + 1
+          if live.length() == 0 {
+            dropped = dropped + 1
+          } else {
+            keep.push(self.rewrite_segment_live(seg.base_offset, live))
+            renumbered = true
           }
-        })
-        keep.push(seg)
+        }
       }
     } else {
-      let mut all_expired = true
-      seg.for_each(seg.base_offset, seg.next_offset, rec => {
-        // Both rule dimensions resolve in one pass over the value (3.4
-        // fourth round): two separate extractions doubled the cost of the
-        // maintenance scan on every record.
-        let (level, service) = @core.ttl_record_slots(rec.value)
-        let days = @core.ttl_days_of(policy, rec.key, level, service)
-        // A negative age means "keep forever" (no matching rule and no
-        // default retention); treating it as an age would mark every record
-        // expired. Quota-only policies rely on this: an unscoped tenant's
-        // records must not age out just because another tenant has
-        // retain-days set.
-        if days < 0 {
-          all_expired = false
-        } else if rec.timestamp + days * (86400000 : Int64) > now {
-          all_expired = false
-        } else {
-          expired_seen = expired_seen + 1
-        }
-      })
-      if all_expired {
-        dropped = dropped + 1
-        if apply {
-          on_drop(seg)
-        } else {
-          keep.push(seg)
-        }
-      } else {
+      let live = collect_live_records(seg, policy, now, default_only)
+      let seg_expired = seg.record_count - live.length()
+      expired_seen = expired_seen + seg_expired
+      if seg_expired == 0 {
         keep.push(seg)
+      } else if !apply {
+        keep.push(seg)
+      } else {
+        on_drop(seg)
+        changed = true
+        rewritten = rewritten + 1
+        if live.length() == 0 {
+          dropped = dropped + 1
+        } else {
+          keep.push(self.rewrite_segment_live(seg.base_offset, live))
+          renumbered = true
+        }
       }
     }
   }
-  self.segments = keep
-  self.index_cache = None
-  (dropped, expired_seen)
+  if apply && changed {
+    self.segments = keep
+    self.index_cache = None
+    // A surviving active run may end before the original next offset (its
+    // expired tail was removed). Log::append detects that gap and starts a
+    // fresh segment at next_offset, so the offset space stays monotonic.
+    if self.partition_ms > 0 && self.segments.length() > 0 {
+      let active = self.segments[self.segments.length() - 1]
+      match active.get(active.base_offset) {
+        Some(rec) =>
+          self.active_bucket = time_bucket(rec.timestamp, self.partition_ms)
+        None => self.active_bucket = -1
+      }
+    }
+    self.flush()
+  } else {
+    self.segments = keep
+  }
+  (dropped, expired_seen, rewritten, renumbered)
 }
 
 ///|

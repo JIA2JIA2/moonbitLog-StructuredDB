@@ -1742,13 +1742,124 @@ test "default TTL expires by segment time bounds without a full scan (3.1)" {
   }
   assert_eq(log.segment_count(), 2)
   let policy : @core.TtlPolicy = { default_days: 1, rules: [], }
-  let (dropped, expired) = log.expire_by_policy(now, policy, on_drop=seg => {
-    ignore(seg)
-  }) catch {
+  let (dropped, expired, rewritten, renumbered) = log.expire_by_policy(
+    now,
+    policy,
+    on_drop=seg => ignore(seg),
+  ) catch {
     _ => panic()
   }
   assert_eq(dropped, 1)
   assert_eq(expired, 3)
+  assert_eq(rewritten, 0)
+  assert_false(renumbered)
   assert_eq(log.segment_count(), 1)
   assert_eq(log.count(), 2)
+}
+
+///|
+test "differentiated TTL locally compacts mixed segments (3.4)" {
+  let log : @log.Log[@backend_mem.MemLog, @backend_mem.MemLog] = @log.Log::new(
+    (1_000_000_000 : Int64),
+    base => mem_segment(base),
+  )
+  let day = 86_400_000L
+  let now = 10L * day
+  // level=info keeps 1 day, level=error keeps 30; k1/k4 expire, k2/k3 live.
+  ignore(
+    log.append(b"k1", b"level=info message=old", now - 2L * day) catch {
+      _ => panic()
+    },
+  )
+  ignore(
+    log.append(b"k2", b"level=error message=recent", now - 2L * day) catch {
+      _ => panic()
+    },
+  )
+  ignore(
+    log.append(b"k3", b"level=info message=fresh", now - 3_600_000L) catch {
+      _ => panic()
+    },
+  )
+  ignore(
+    log.append(b"k4", b"level=error message=ancient", now - 40L * day) catch {
+      _ => panic()
+    },
+  )
+  assert_eq(log.segment_count(), 1)
+  let policy : @core.TtlPolicy = {
+    default_days: 30,
+    rules: [(b"level", b"info", 1L)],
+  }
+  let (dropped, expired, rewritten, renumbered) = log.expire_by_policy(
+    now,
+    policy,
+    on_drop=seg => ignore(seg),
+  ) catch {
+    _ => panic()
+  }
+  assert_eq(dropped, 0)
+  assert_eq(expired, 2)
+  assert_eq(rewritten, 1)
+  assert_true(renumbered)
+  assert_eq(log.count(), 2)
+  assert_eq(log.next_offset(), (4 : UInt64))
+  // The two survivors are packed from the segment's base: k2 -> 0, k3 -> 1.
+  match log.get((0 : UInt64)) {
+    Some(rec) => assert_eq(rec.value, b"level=error message=recent")
+    None => panic()
+  }
+  match log.get((1 : UInt64)) {
+    Some(rec) => assert_eq(rec.value, b"level=info message=fresh")
+    None => panic()
+  }
+  match log.get((2 : UInt64)) {
+    Some(_) => panic()
+    None => ()
+  }
+  match log.get((3 : UInt64)) {
+    Some(_) => panic()
+    None => ()
+  }
+  let report = log.verify()
+  match report.first_bad_offset {
+    Some(_) => panic()
+    None => ()
+  }
+}
+
+///|
+test "default TTL rewrites the mixed boundary segment, not just whole ones (3.4)" {
+  let log : @log.Log[@backend_mem.MemLog, @backend_mem.MemLog] = @log.Log::new(
+    (1_000_000_000 : Int64),
+    base => mem_segment(base),
+  )
+  let day = 86_400_000L
+  let now = 10L * day
+  ignore(log.append(b"old1", b"v", 0L) catch { _ => panic() })
+  ignore(log.append(b"old2", b"v", 1L) catch { _ => panic() })
+  ignore(log.append(b"new1", b"v", now) catch { _ => panic() })
+  ignore(log.append(b"new2", b"v", now) catch { _ => panic() })
+  let policy : @core.TtlPolicy = { default_days: 1, rules: [], }
+  let (dropped, expired, rewritten, renumbered) = log.expire_by_policy(
+    now,
+    policy,
+    on_drop=seg => ignore(seg),
+  ) catch {
+    _ => panic()
+  }
+  assert_eq(dropped, 0)
+  assert_eq(expired, 2)
+  assert_eq(rewritten, 1)
+  assert_true(renumbered)
+  assert_eq(log.count(), 2)
+  // The two live records are packed from offset 0.
+  match log.get((0 : UInt64)) {
+    Some(rec) => assert_eq(rec.timestamp, now)
+    None => panic()
+  }
+  match log.get((2 : UInt64)) {
+    Some(_) => panic()
+    None => ()
+  }
 }

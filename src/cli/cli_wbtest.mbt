@@ -790,6 +790,56 @@ test "compact rewrites clear cursors, import keeps them (6.6)" {
 }
 
 ///|
+test "ttl-expire rewrites a mixed segment and audits the run (3.4)" {
+  let dir = "/tmp/moonlog-wbtest-ttl-audit"
+  remove_tree(dir)
+  ignore(@backend_native.ensure_dir(dir))
+  let now = now_ms()
+  let log = @backend_native.open_log_dir(dir, (1_000_000 : Int64))
+  ignore(log.append(b"old", b"level=info message=old", now - 2L * 86_400_000L))
+  ignore(log.append(b"new", b"level=error message=new", now))
+  @backend_native.flush_meta(dir, log)
+  close_log(log)
+  @backend_native.write_file(dir + "/TTL", b"default 1\n") catch {
+    _ => panic()
+  }
+  // TTL renumbering clears consumer positions but must keep the ingest
+  // source position: that one is a source byte offset, not a log offset.
+  @backend_native.save_cursor(dir, (2 : UInt64))
+  @backend_native.save_named_cursor(dir, "ingest-src", (1234 : UInt64))
+  cmd_ttl_expire(dir, false, false)
+  assert_false(@backend_native.file_exists(@backend_native.cursor_path(dir)))
+  assert_true(@backend_native.file_exists(dir + "/CURSOR.ingest-src"))
+  assert_eq(
+    @backend_native.load_named_cursor(dir, "ingest-src"),
+    (1234 : UInt64),
+  )
+  let reopened = @backend_native.open_log_dir(dir, (1_000_000 : Int64))
+  assert_eq(reopened.count(), 1)
+  match reopened.get((0 : UInt64)) {
+    Some(rec) => assert_eq(rec.value, b"level=error message=new")
+    None => panic()
+  }
+  match reopened.get((1 : UInt64)) {
+    Some(_) => panic()
+    None => ()
+  }
+  @backend_native.flush_meta(dir, reopened)
+  close_log(reopened)
+  let audit = @backend_native.read_file(dir + "/TTL_AUDIT")
+  let text = @utf8.decode_lossy(audit)
+  assert_true(text.contains("\"event\":\"ttl_expire\""))
+  assert_true(text.contains("\"segments_rewritten\":1"))
+  assert_true(text.contains("\"offsets_renumbered\":true"))
+  assert_true(text.contains("\"cursors_cleared\":1"))
+  assert_true(text.contains("\"records_expired\":1"))
+  assert_true(text.contains("\"prev\":\""))
+  // The read-only audit path stays queryable and its chain verifies.
+  cmd_ttl_audit(dir, (None : String?), (None : String?), Some("5"), true, true)
+  remove_tree(dir)
+}
+
+///|
 fn test_ingest_options() -> IngestOptions {
   {
     format: "lines",

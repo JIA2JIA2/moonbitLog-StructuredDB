@@ -36,9 +36,10 @@
 ///   prune-expired <dir> <ttl>        drop segments last updated before now-ttl
 ///   prune-superseded <dir>           drop segments fully superseded by later records
 ///   ttl-expire <dir> [--dry-run] [--json]
-///                                    differentiated-TTL expiry per <dir>/TTL
-///                                    (default/service/level rules); applied
-///                                    runs append to TTL_AUDIT
+///                                    differentiated-TTL expiry per <dir>/TTL;
+///                                    whole expired segments are reclaimed and
+///                                    mixed segments locally compacted; applied
+///                                    runs append counts to TTL_AUDIT
 ///   ttl-audit <dir> [--since ms] [--until ms] [--limit N]
 ///              [--json] [--verify]   query the TTL_AUDIT trail (events,
 ///                                    trigger, counts, policy); rotations
@@ -2996,6 +2997,9 @@ fn append_ttl_audit(
   policy_text : String,
   dropped : Int32,
   expired : Int32,
+  rewritten : Int32,
+  renumbered : Bool,
+  cursors_cleared : Int32,
   trigger : String,
 ) -> Unit {
   let path = ttl_audit_path(dir)
@@ -3009,6 +3013,12 @@ fn append_ttl_audit(
     "\"" +
     ",\"segments_dropped\":" +
     dropped.to_string() +
+    ",\"segments_rewritten\":" +
+    rewritten.to_string() +
+    ",\"offsets_renumbered\":" +
+    (if renumbered { "true" } else { "false" }) +
+    ",\"cursors_cleared\":" +
+    cursors_cleared.to_string() +
     ",\"records_expired\":" +
     expired.to_string() +
     ",\"policy\":\"" +
@@ -3184,6 +3194,9 @@ fn cmd_ttl_audit(
         let mut event = ""
         let mut trigger = ""
         let mut dropped = ""
+        let mut rewritten = ""
+        let mut renumbered = ""
+        let mut cursors = ""
         let mut expired = ""
         let mut policy = ""
         let mut ok = false
@@ -3202,6 +3215,12 @@ fn cmd_ttl_audit(
             trigger = v
           } else if k == "segments_dropped" {
             dropped = v
+          } else if k == "segments_rewritten" {
+            rewritten = v
+          } else if k == "offsets_renumbered" {
+            renumbered = v
+          } else if k == "cursors_cleared" {
+            cursors = v
           } else if k == "records_expired" {
             expired = v
           } else if k == "policy" {
@@ -3237,7 +3256,10 @@ fn cmd_ttl_audit(
           }
           if json {
             out.write_string(
-              line_text_of_event(ts, event, trigger, dropped, expired, policy),
+              line_text_of_event(
+                ts, event, trigger, dropped, rewritten, renumbered, cursors, expired,
+                policy,
+              ),
             )
             out.write_string(",")
           } else {
@@ -3251,6 +3273,12 @@ fn cmd_ttl_audit(
               trigger +
               "  dropped=" +
               dropped +
+              "  rewritten=" +
+              rewritten +
+              "  renumbered=" +
+              (if renumbered.length() == 0 { "false" } else { renumbered }) +
+              "  cursors=" +
+              (if cursors.length() == 0 { "0" } else { cursors }) +
               "  expired=" +
               expired +
               "  policy=" +
@@ -3333,6 +3361,9 @@ fn line_text_of_event(
   event : String,
   trigger : String,
   dropped : String,
+  rewritten : String,
+  renumbered : String,
+  cursors : String,
   expired : String,
   policy : String,
 ) -> String {
@@ -3348,6 +3379,12 @@ fn line_text_of_event(
   json_escape_str(trigger) +
   "\",\"segments_dropped\":" +
   (if dropped.length() == 0 { "0" } else { dropped }) +
+  ",\"segments_rewritten\":" +
+  (if rewritten.length() == 0 { "0" } else { rewritten }) +
+  ",\"offsets_renumbered\":" +
+  (if renumbered.length() == 0 { "false" } else { renumbered }) +
+  ",\"cursors_cleared\":" +
+  (if cursors.length() == 0 { "0" } else { cursors }) +
   ",\"records_expired\":" +
   (if expired.length() == 0 { "0" } else { expired }) +
   ",\"policy\":\"" +
@@ -3392,7 +3429,7 @@ fn cmd_ttl_expire(
       println(
         "{\"policy\":false,\"dry_run\":" +
         (if dry_run { "true" } else { "false" }) +
-        ",\"segments_dropped\":0,\"records_expired\":0}",
+        ",\"segments_dropped\":0,\"segments_rewritten\":0,\"offsets_renumbered\":false,\"cursors_cleared\":0,\"records_expired\":0}",
       )
     } else {
       println(
@@ -3408,7 +3445,7 @@ fn cmd_ttl_expire(
   }
   run_locked(dir, true, () => {
     let log = open_log(dir)
-    let (dropped, expired) = log.expire_by_policy(
+    let (dropped, expired, rewritten, renumbered) = log.expire_by_policy(
       now_ms(),
       policy,
       apply=!dry_run,
@@ -3419,9 +3456,18 @@ fn cmd_ttl_expire(
     )
     @backend_native.flush_meta(dir, log)
     close_log(log)
+    let mut cursors_cleared = 0
+    let mut dedup_cleared = false
     if !dry_run {
+      if renumbered {
+        cursors_cleared = @backend_native.clear_consumer_cursor_files(dir)
+        dedup_cleared = @backend_native.remove_file(dir + "/" + DEDUP_FILE)
+      }
       quota_recalc_storage_quiet(dir)
-      append_ttl_audit(dir, audit_policy, dropped, expired, "cli")
+      append_ttl_audit(
+        dir, audit_policy, dropped, expired, rewritten, renumbered, cursors_cleared,
+        "cli",
+      )
     }
     if json {
       println(
@@ -3429,6 +3475,12 @@ fn cmd_ttl_expire(
         (if dry_run { "true" } else { "false" }) +
         ",\"segments_dropped\":" +
         dropped.to_string() +
+        ",\"segments_rewritten\":" +
+        rewritten.to_string() +
+        ",\"offsets_renumbered\":" +
+        (if renumbered { "true" } else { "false" }) +
+        ",\"cursors_cleared\":" +
+        cursors_cleared.to_string() +
         ",\"records_expired\":" +
         expired.to_string() +
         ",\"audited\":" +
@@ -3440,6 +3492,8 @@ fn cmd_ttl_expire(
         "dry-run: would drop " +
         dropped.to_string() +
         " segment(s), " +
+        rewritten.to_string() +
+        " rewritten, " +
         expired.to_string() +
         " record(s) expired",
       )
@@ -3448,9 +3502,23 @@ fn cmd_ttl_expire(
         "dropped " +
         dropped.to_string() +
         " segment(s), " +
+        rewritten.to_string() +
+        " rewritten, " +
         expired.to_string() +
-        " record(s) expired (audited)",
+        " record(s) expired (audited)" +
+        (if renumbered {
+          " [offsets renumbered; " +
+          cursors_cleared.to_string() +
+          " consumer cursor(s) cleared]"
+        } else {
+          ""
+        }),
       )
+      if dedup_cleared {
+        println(
+          "dedup index cleared: renumbered offsets no longer match its rows (rebuilt from the log on the next dedup run)",
+        )
+      }
     }
   })
 }
@@ -3564,16 +3632,23 @@ fn run_maintenance(
     }
     let policy = effective_ttl_policy(dir, base_policy)
     if policy.default_days >= 0 || policy.rules.length() > 0 {
-      let (td, te) = log.expire_by_policy(now_ms(), policy, on_drop=seg => {
+      let (td, te, tr, tre) = log.expire_by_policy(now_ms(), policy, on_drop=seg => {
         @backend_native.remove_segment_files(dir, seg.base_offset)
         seg.writer.close()
       })
+      let mut cursors_cleared = 0
+      if tre {
+        cursors_cleared = @backend_native.clear_consumer_cursor_files(dir)
+        ignore(@backend_native.remove_file(dir + "/" + DEDUP_FILE))
+      }
       let audit_policy = if raw_policy.length() > 0 {
         @utf8.decode_lossy(raw_policy)
       } else {
         "from QUOTA retain-days"
       }
-      append_ttl_audit(dir, audit_policy, td, te, "maintain")
+      append_ttl_audit(
+        dir, audit_policy, td, te, tr, tre, cursors_cleared, "maintain",
+      )
     }
     // Build missing inverted/field-column sidecars so indexed queries load
     // them instead of rebuilding from data (3.2). An existing sidecar is left

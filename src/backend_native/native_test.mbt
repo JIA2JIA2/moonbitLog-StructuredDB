@@ -754,6 +754,129 @@ test "columnar compress round-trips a multi-segment store (3.3)" {
 }
 
 ///|
+test "TTL rewrites a mixed active segment and keeps offsets across reopen (3.4)" {
+  let dir = "/tmp/moonlog_ttl_mixed"
+  ignore(@backend_native.ensure_dir(dir))
+  clean_dir(dir)
+  let day = 86_400_000L
+  let now = 10L * day
+  let log = @backend_native.open_log_dir(dir, (1_000_000_000 : Int64)) catch {
+    _ => panic()
+  }
+  ignore(log.append(b"old1", b"v1", 0L) catch { _ => panic() })
+  ignore(log.append(b"old2", b"v2", 1L) catch { _ => panic() })
+  ignore(log.append(b"new1", b"v3", now) catch { _ => panic() })
+  ignore(log.append(b"new2", b"v4", now) catch { _ => panic() })
+  @backend_native.flush_meta(dir, log) catch {
+    _ => panic()
+  }
+  let policy : @core.TtlPolicy = { default_days: 1, rules: [], }
+  let (dropped, expired, rewritten, renumbered) = log.expire_by_policy(
+    now,
+    policy,
+    on_drop=seg => {
+      @backend_native.remove_segment_files(dir, seg.base_offset)
+      seg.writer.close()
+    },
+  ) catch {
+    _ => panic()
+  }
+  assert_eq(dropped, 0)
+  assert_eq(expired, 2)
+  assert_eq(rewritten, 1)
+  assert_true(renumbered)
+  assert_eq(log.count(), 2)
+  @backend_native.flush_meta(dir, log) catch {
+    _ => panic()
+  }
+  for seg in log.segments {
+    seg.writer.close()
+  }
+  let reopened = @backend_native.open_log_dir(dir, (1_000_000_000 : Int64)) catch {
+    _ => panic()
+  }
+  assert_eq(reopened.count(), 2)
+  assert_eq(reopened.next_offset(), (4 : UInt64))
+  match reopened.get((0 : UInt64)) {
+    Some(rec) => assert_eq(rec.value, b"v3")
+    None => panic()
+  }
+  match reopened.get((1 : UInt64)) {
+    Some(rec) => assert_eq(rec.value, b"v4")
+    None => panic()
+  }
+  match reopened.get((2 : UInt64)) {
+    Some(_) => panic()
+    None => ()
+  }
+  // The preserved next offset, not the last surviving record, is where the
+  // next append lands.
+  let next = reopened.append(b"new3", b"v5", now) catch { _ => panic() }
+  assert_eq(next, (4 : UInt64))
+  @backend_native.flush_meta(dir, reopened) catch {
+    _ => panic()
+  }
+  for seg in reopened.segments {
+    seg.writer.close()
+  }
+  clean_dir(dir)
+}
+
+///|
+test "TTL removing every active record still preserves next_offset (3.4)" {
+  let dir = "/tmp/moonlog_ttl_empty"
+  ignore(@backend_native.ensure_dir(dir))
+  clean_dir(dir)
+  let log = @backend_native.open_log_dir(dir, (1_000_000_000 : Int64)) catch {
+    _ => panic()
+  }
+  ignore(log.append(b"k", b"v", 0L) catch { _ => panic() })
+  ignore(log.append(b"k", b"v", 1L) catch { _ => panic() })
+  ignore(log.append(b"k", b"v", 2L) catch { _ => panic() })
+  @backend_native.flush_meta(dir, log) catch {
+    _ => panic()
+  }
+  let policy : @core.TtlPolicy = { default_days: 1, rules: [], }
+  let (dropped, expired, rewritten, renumbered) = log.expire_by_policy(
+    2L * 86_400_000L,
+    policy,
+    on_drop=seg => {
+      @backend_native.remove_segment_files(dir, seg.base_offset)
+      seg.writer.close()
+    },
+  ) catch {
+    _ => panic()
+  }
+  assert_eq(dropped, 1)
+  assert_eq(expired, 3)
+  assert_eq(rewritten, 0)
+  assert_false(renumbered)
+  assert_eq(log.count(), 0)
+  @backend_native.flush_meta(dir, log) catch {
+    _ => panic()
+  }
+  for seg in log.segments {
+    seg.writer.close()
+  }
+  let reopened = @backend_native.open_log_dir(dir, (1_000_000_000 : Int64)) catch {
+    _ => panic()
+  }
+  assert_eq(reopened.count(), 0)
+  assert_eq(reopened.next_offset(), (3 : UInt64))
+  let next = reopened.append(b"k", b"fresh", 2L * 86_400_000L) catch {
+    _ => panic()
+  }
+  assert_eq(next, (3 : UInt64))
+  @backend_native.flush_meta(dir, reopened) catch {
+    _ => panic()
+  }
+  for seg in reopened.segments {
+    seg.writer.close()
+  }
+  clean_dir(dir)
+}
+
+///|
 test "flush_meta persists the key index and reopen reads it back" {
   let dir = "/tmp/moonlog_keystore"
   ignore(@backend_native.ensure_dir(dir))

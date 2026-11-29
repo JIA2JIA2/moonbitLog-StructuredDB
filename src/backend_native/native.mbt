@@ -1081,6 +1081,7 @@ pub fn open_log_dir(
             segs,
             sync~,
             partition_ms~,
+            next_offset=Some(m.next_offset),
           )
         } else {
           for seg in segs {
@@ -1350,6 +1351,35 @@ pub fn clear_cursor_files(dir : String) -> Int32 raise @io.IoError {
     }
   }
   for name in list_named_cursors(dir) {
+    if remove_file(dir + "/" + named_cursor_name(name)) {
+      cleared = cleared + 1
+    }
+  }
+  cleared
+}
+
+///|
+/// Clear only consumer positions (`CURSOR` / `CURSOR.<name>`) while keeping
+/// ingest resumable-source cursors. TTL renumbering invalidates log offsets,
+/// but `CURSOR.ingest-<path>` (and named cursors carrying a source-tail
+/// suffix) hold source byte positions, exactly the ones `min_cursor_guard`
+/// excludes. Dropping them would make the next `ingest` replay the whole
+/// source and duplicate every record — the automatic maintain path would do
+/// that on each pass that expired anything.
+pub fn clear_consumer_cursor_files(dir : String) -> Int32 raise @io.IoError {
+  let mut cleared = 0
+  if file_exists(cursor_path(dir)) {
+    if remove_file(cursor_path(dir)) {
+      cleared = cleared + 1
+    }
+  }
+  for name in list_named_cursors(dir) {
+    if name.has_prefix("ingest-") {
+      continue
+    }
+    if name.length() > 0 && file_size(dir + "/CURSOR." + name) > 16 {
+      continue
+    }
     if remove_file(dir + "/" + named_cursor_name(name)) {
       cleared = cleared + 1
     }
