@@ -268,6 +268,28 @@ test "json_object_fields flattens top-level object fields" {
 }
 
 ///|
+test "json_object_fields preserves integers above 2^53 exactly" {
+  let f = @core.json_object_fields(
+    b"{\"n\":1234567890123456789,\"big\":9007199254740993,\"neg\":-9007199254740993,\"f\":1.5,\"one\":1.0,\"exp\":1e3}",
+  )
+  // A parsed Double rounds ...993 to ...992 and ...789 to ...800; the source
+  // spelling must survive because these are common snowflake IDs / ns stamps.
+  assert_eq(field_of(f, b"n"), b"1234567890123456789")
+  assert_eq(field_of(f, b"big"), b"9007199254740993")
+  assert_eq(field_of(f, b"neg"), b"-9007199254740993")
+  // Ordinary numbers keep the old normalized rendering: downstream timestamp
+  // parsing relies on exponent forms becoming plain integer milliseconds.
+  assert_eq(field_of(f, b"f"), b"1.5")
+  assert_eq(field_of(f, b"one"), b"1")
+  assert_eq(field_of(f, b"exp"), b"1000")
+  // The wrapper-prefix retry path preserves it too.
+  let w = @core.json_object_fields(
+    b"2024-09-02T10:00:00Z {\"n\":1234567890123456789}",
+  )
+  assert_eq(field_of(w, b"n"), b"1234567890123456789")
+}
+
+///|
 test "parse_by_template supports restricted grok patterns" {
   let tpl = b"<ip:[\\d.]+> - <user:\\S+> [<ts:[0-9A-Za-z/:+ -]+>] \"<method:\\w+> <path:\\S+> <proto:\\S+>\" <status:\\d+> <size:\\d+>"
   let line = b"127.0.0.1 - frank [10/Oct/2000:13:55:36 -0700] \"GET /a.gif HTTP/1.0\" 200 2326"

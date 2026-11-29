@@ -1122,6 +1122,34 @@ pub fn parse_by_template(
 }
 
 ///|
+/// Render a JSON number as text. The parsed Double loses integers above 2^53
+/// (snowflake IDs, nanosecond timestamps) while `repr` keeps the source
+/// spelling; use `repr` only for large plain integers so ordinary numbers stay
+/// normalized (`1.0` -> `1`) and exponent forms (`1.72e12`) still render as a
+/// parseable integer timestamp downstream.
+fn json_number_text(n : Double, repr : String?) -> String {
+  match repr {
+    Some(r) => {
+      let mut plain = true
+      let mut digits = 0
+      for ch in r {
+        if ch == '.' || ch == 'e' || ch == 'E' {
+          plain = false
+        } else if ch != '-' {
+          digits = digits + 1
+        }
+      }
+      if plain && digits > 15 {
+        r
+      } else {
+        n.to_string()
+      }
+    }
+    None => n.to_string()
+  }
+}
+
+///|
 /// Recursively flatten a JSON value: nested objects become dotted field names
 /// (`a.b.c`), arrays serialize as compact JSON, scalars render as text.
 fn flatten_json_value(
@@ -1138,7 +1166,9 @@ fn flatten_json_value(
     _ => {
       let text = match value {
         String(s) => s
-        Number(n, ..) => n.to_string()
+        // Large plain integers keep their source spelling (Double loses
+        // precision above 2^53); everything else stays Double-normalized.
+        Number(n, repr~) => json_number_text(n, repr)
         True => "true"
         False => "false"
         Null => "null"
@@ -1215,7 +1245,9 @@ pub fn json_object_fields(
   line : Bytes,
 ) -> Array[(Bytes, Bytes)] raise @json.ParseError {
   let out : Array[(Bytes, Bytes)] = []
-  let direct : Json? = Some(@json.parse(@utf8.decode_lossy(line))) catch {
+  let direct : Json? = Some(
+    @json.parse(@utf8.decode_lossy(line), preserve_number_repr=true),
+  ) catch {
     _ => None
   }
   match direct {
@@ -1229,7 +1261,10 @@ pub fn json_object_fields(
     None =>
       match json_object_span(line) {
         Some((start, end)) => {
-          let parsed = @json.parse(@utf8.decode_lossy(slice(line, start, end))) catch {
+          let parsed = @json.parse(
+            @utf8.decode_lossy(slice(line, start, end)),
+            preserve_number_repr=true,
+          ) catch {
             _ => raise @json.ParseError::InvalidEof
           }
           match parsed {
