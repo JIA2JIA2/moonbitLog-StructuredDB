@@ -322,7 +322,9 @@ fn NativeFileLog::ensure_decompressed(
   }
   let raw_size = self.size
   let raw = try {
-    if self.comp_algo == 2 {
+    if self.comp_algo == 3 {
+      @core.columnar_decompress(compressed, raw_size)
+    } else if self.comp_algo == 2 {
       @core.lz_decompress(compressed, raw_size)
     } else {
       @core.rle_decompress(compressed, raw_size)
@@ -1154,7 +1156,7 @@ pub fn flush_meta(
 pub fn compress_rolled_segments(
   dir : String,
   log : @log.Log[NativeFileLog, NativeFileLog],
-  algo~ : Int32 = 2,
+  algo~ : Int32 = 3,
 ) -> Int32 raise @io.IoError {
   let n = log.segment_count()
   let mut packed = 0
@@ -1173,24 +1175,40 @@ pub fn compress_rolled_segments(
         i = i + 1
         continue
       }
-      if !seg.is_compressed() {
+      // An existing RLE/LZSS segment is upgraded to the columnar codec; a
+      // segment already in the target codec is left untouched, so repeated
+      // maintenance passes do not rewrite the whole store.
+      let upgrade = algo == 3 && seg.comp_algo() != 3
+      if !seg.is_compressed() || upgrade {
         let raw_size = seg.byte_size()
         let raw = seg.reader.read_at((0 : Int64), raw_size.to_int())
         seg.set_checksum(@core.crc32(raw))
-        let packed_bytes = if algo == 1 {
-          @core.rle_compress(raw)
+        let (packed_bytes, used_algo) = if algo == 1 {
+          (@core.rle_compress(raw), 1)
+        } else if algo == 3 {
+          match @core.columnar_compress(raw) {
+            Some(c) =>
+              if c.length() < raw.length() {
+                (c, 3)
+              } else {
+                (@core.lz_compress(raw), 2)
+              }
+            None => (@core.lz_compress(raw), 2)
+          }
         } else {
-          @core.lz_compress(raw)
+          (@core.lz_compress(raw), 2)
         }
-        // Only replace the raw segment when the candidate is actually smaller:
-        // tiny or incompressible segments would otherwise grow on disk.
-        if packed_bytes.length() < raw.length() {
+        let current_size = segment_file_size(dir, seg.base_offset)
+        // Only replace the segment when the candidate is actually smaller:
+        // tiny or incompressible segments would otherwise grow on disk, and an
+        // upgrade must beat the codec it replaces, not just the logical size.
+        if packed_bytes.length() < current_size.to_int() {
           write_file_atomic(
             dir,
             @segment.segment_file_name(seg.base_offset),
             packed_bytes,
           )
-          seg.mark_compressed(raw_size, algo)
+          seg.mark_compressed(raw_size, used_algo)
           seg.mark_fsync_clean()
           // Persist the compressed segment meta before reopening: without
           // this the on-disk .index still says `compressed=false` and the
@@ -1230,7 +1248,7 @@ pub fn compress_rolled_segments(
 pub fn compress_log_dir(
   dir : String,
   roll_size : Int64,
-  algo~ : Int32 = 2,
+  algo~ : Int32 = 3,
 ) -> Int32 raise @io.IoError {
   let log = open_log_dir(dir, roll_size)
   let packed = compress_rolled_segments(dir, log, algo~)
@@ -1247,14 +1265,21 @@ pub fn compress_log_dir(
 pub fn count_compressible_segments(
   dir : String,
   roll_size : Int64,
+  algo~ : Int32 = 3,
 ) -> Int32 raise @io.IoError {
   let log = open_log_dir(dir, roll_size)
   let n = log.segment_count()
   let mut count = 0
   let mut i = 0
   while i < n {
-    if i < n - 1 && !log.segments[i].is_compressed() {
-      count = count + 1
+    if i < n - 1 {
+      let seg = log.segments[i]
+      let cold = is_symlink(
+        dir + "/" + @segment.segment_file_name(seg.base_offset),
+      )
+      if !cold && (!seg.is_compressed() || (algo == 3 && seg.comp_algo() != 3)) {
+        count = count + 1
+      }
     }
     i = i + 1
   }

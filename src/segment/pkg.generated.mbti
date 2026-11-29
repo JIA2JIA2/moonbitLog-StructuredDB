@@ -8,7 +8,11 @@ import {
 }
 
 // Values
+pub fn decode_inv_fields(Bytes) -> InvIndex raise @core.MetaError
+
 pub fn decode_inv_index(Bytes) -> InvIndex raise @core.MetaError
+
+pub fn decode_inv_terms(Bytes) -> InvIndex raise @core.MetaError
 
 pub fn decode_segment_meta(Bytes) -> SegmentMeta raise @core.MetaError
 
@@ -68,6 +72,7 @@ pub(all) struct Segment[W, R] {
   mut ts_samples : Array[(UInt64, Int64)]
   mut fsync_dirty : Bool
   mut inv_index : InvIndex?
+  mut inv_mode : Int32
 }
 pub fn[W : @io.LogWriter, R] Segment::append(Self[W, R], Bytes, Bytes, Int64, kind? : @core.RecordKind) -> UInt64 raise @io.IoError
 pub fn[W, R] Segment::apply_meta(Self[W, R], SegmentMeta) -> Unit

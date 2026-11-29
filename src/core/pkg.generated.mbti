@@ -17,6 +17,10 @@ pub fn bytes_contains_ci(Bytes, Bytes) -> Bool
 
 pub fn canonical_field(Bytes) -> Int32
 
+pub fn columnar_compress(Bytes) -> Bytes?
+
+pub fn columnar_decompress(Bytes, Int64) -> Bytes raise MetaError
+
 pub fn crc32(Bytes) -> UInt32
 
 pub fn crc32_range(Bytes, Int32, Int32) -> UInt32
@@ -36,6 +40,8 @@ pub fn is_stack_frame(Bytes) -> Bool
 pub fn json_object_fields(Bytes) -> Array[(Bytes, Bytes)] raise @json.ParseError
 
 pub fn level_rank(Bytes) -> Int32
+
+pub fn level_word_for_field(Bytes, Bytes) -> Bytes?
 
 pub fn level_word_from_syslog(Bytes) -> Bytes?
 
@@ -210,6 +216,7 @@ pub(all) struct SamplingConfig {
 
 pub(all) struct SchemaFields {
   ts : Int64?
+  ts_from_source : Bool
   level : Bytes?
   service : Bytes?
   host : Bytes?

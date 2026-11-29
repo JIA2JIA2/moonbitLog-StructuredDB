@@ -250,3 +250,365 @@ pub fn lz_decompress(data : Bytes, raw_len : Int64) -> Bytes raise MetaError {
   }
   Bytes::from_fixedarray(out, len=produced)
 }
+
+///|
+/// Columnar record codec (3.3): instead of compressing the row stream as one
+/// buffer, split a segment into homogeneous columns — delete flags, offset
+/// deltas, timestamp deltas, a key dictionary plus per-record key indices,
+/// value lengths and the concatenated values — and LZSS each column
+/// separately. The fixed 33-byte row header (length, offset, timestamp, key
+/// and value lengths, CRC) and the repeated keys nearly vanish; only the
+/// payload remains, so a log segment typically shrinks several times more
+/// than the same bytes compressed as a row stream. The decoder rebuilds the
+/// canonical row bytes, so every reader (scan/query/verify/fsck) keeps the
+/// existing record format and correctness checks unchanged.
+const COL_MAGIC : UInt32 = 0x33434C4D
+
+///|
+const COL_VERSION : UInt32 = 1
+
+///|
+const COL_SECTIONS : Int32 = 6
+
+///|
+const COL_HEADER : Int32 = 12 + COL_SECTIONS * 8
+
+///|
+fn col_write_uvarint(buf : @buffer.Buffer, v : UInt64) -> Unit {
+  let mut x = v
+  while x >= (0x80 : UInt64) {
+    buf.write_byte(((x & (0x7F : UInt64)) | (0x80 : UInt64)).to_int().to_byte())
+    x = x >> 7
+  }
+  buf.write_byte(x.to_int().to_byte())
+}
+
+///|
+fn col_read_uvarint(
+  data : Bytes,
+  pos : Int32,
+  end : Int32,
+) -> (UInt64, Int32) raise MetaError {
+  let mut x : UInt64 = 0
+  let mut shift = 0
+  let mut p = pos
+  let mut go = true
+  while go {
+    if p >= end {
+      raise MetaError::Truncated(p)
+    }
+    let b = data.at(p).to_int()
+    x = x | ((b & 0x7F).to_uint64() << shift)
+    p = p + 1
+    if b < 0x80 {
+      go = false
+    } else {
+      shift = shift + 7
+      if shift > 63 {
+        raise MetaError::Truncated(p)
+      }
+    }
+  }
+  (x, p)
+}
+
+///|
+fn col_zigzag_encode(x : Int64) -> UInt64 {
+  ((x << 1) ^ (x >> 63)).reinterpret_as_uint64()
+}
+
+///|
+fn col_zigzag_decode(v : UInt64) -> Int64 {
+  let low = (v & (1 : UInt64)).reinterpret_as_int64()
+  let half = (v >> 1).reinterpret_as_int64()
+  half ^ ((0 : Int64) - low)
+}
+
+///|
+fn col_read_u32(data : Bytes, pos : Int32) -> UInt32 {
+  data.at(pos).to_uint() |
+  (data.at(pos + 1).to_uint() << 8) |
+  (data.at(pos + 2).to_uint() << 16) |
+  (data.at(pos + 3).to_uint() << 24)
+}
+
+///|
+/// Compress a raw record stream into the columnar frame. Returns `None` when
+/// the bytes are not a valid record stream (torn tail, bad CRC): the caller
+/// then falls back to the row-stream LZSS codec rather than failing the
+/// maintenance pass.
+pub fn columnar_compress(data : Bytes) -> Bytes? {
+  let n = data.length()
+  let flags = @buffer.Buffer::Buffer()
+  let offsets = @buffer.Buffer::Buffer()
+  let timestamps = @buffer.Buffer::Buffer()
+  let key_indices = @buffer.Buffer::Buffer()
+  let value_lens = @buffer.Buffer::Buffer()
+  let values = @buffer.Buffer::Buffer()
+  let dict : @hashmap.HashMap[Bytes, Int32] = @hashmap.HashMap::HashMap([])
+  let keys : Array[Bytes] = []
+  let mut pos = 0
+  let mut count = 0
+  let mut prev_offset : UInt64 = 0
+  let mut prev_ts : Int64 = 0
+  let mut flag_byte : Int32 = 0
+  while pos < n {
+    let decoded : (Record, Int32)? = Some(decode_record(data, pos)) catch {
+      _ => None
+    }
+    let (rec, next) = match decoded {
+      Some(x) => x
+      None => return None
+    }
+    if rec.is_delete() {
+      flag_byte = flag_byte | (1 << (count % 8))
+    }
+    if count % 8 == 7 {
+      flags.write_byte(flag_byte.to_byte())
+      flag_byte = 0
+    }
+    if count == 0 {
+      col_write_uvarint(offsets, rec.offset)
+      col_write_uvarint(timestamps, col_zigzag_encode(rec.timestamp))
+    } else {
+      col_write_uvarint(offsets, rec.offset - prev_offset)
+      col_write_uvarint(timestamps, col_zigzag_encode(rec.timestamp - prev_ts))
+    }
+    prev_offset = rec.offset
+    prev_ts = rec.timestamp
+    let key_idx = match dict.get(rec.key) {
+      Some(i) => i
+      None => {
+        let i = keys.length()
+        dict.set(rec.key, i)
+        keys.push(rec.key)
+        i
+      }
+    }
+    col_write_uvarint(key_indices, key_idx.to_uint64())
+    col_write_uvarint(value_lens, rec.value.length().to_uint64())
+    values.write_bytes(rec.value)
+    pos = next
+    count = count + 1
+  }
+  if pos != n {
+    return None
+  }
+  if flag_byte != 0 || count % 8 != 0 {
+    flags.write_byte(flag_byte.to_byte())
+  }
+  let key_dict = @buffer.Buffer::Buffer()
+  col_write_uvarint(key_dict, keys.length().to_uint64())
+  for k in keys {
+    col_write_uvarint(key_dict, k.length().to_uint64())
+    key_dict.write_bytes(k)
+  }
+  key_dict.write_bytes(key_indices.to_bytes())
+  let sections : Array[Bytes] = [
+    flags.to_bytes(),
+    offsets.to_bytes(),
+    timestamps.to_bytes(),
+    key_dict.to_bytes(),
+    value_lens.to_bytes(),
+    values.to_bytes(),
+  ]
+  let payloads : Array[Bytes] = []
+  let comp_lens : Array[Int32] = []
+  for s in sections {
+    let packed = lz_compress(s)
+    if packed.length() < s.length() {
+      payloads.push(packed)
+      comp_lens.push(packed.length())
+    } else {
+      payloads.push(s)
+      comp_lens.push(0)
+    }
+  }
+  let out = @buffer.Buffer::Buffer()
+  out.write_uint_le(COL_MAGIC)
+  out.write_uint_le(COL_VERSION)
+  out.write_uint_le(count.reinterpret_as_uint())
+  let mut i = 0
+  while i < COL_SECTIONS {
+    out.write_uint_le(sections[i].length().reinterpret_as_uint())
+    out.write_uint_le(comp_lens[i].reinterpret_as_uint())
+    i = i + 1
+  }
+  for p in payloads {
+    out.write_bytes(p)
+  }
+  Some(out.to_bytes())
+}
+
+///|
+/// Inverse of `columnar_compress`: rebuild the canonical row stream. Every
+/// length and index is bounds-checked against its column, so a corrupt frame
+/// raises instead of over-reading; the caller maps the error onto the same
+/// `Corrupt` failure the row-stream codecs produce.
+pub fn columnar_decompress(
+  data : Bytes,
+  raw_len : Int64,
+) -> Bytes raise MetaError {
+  if raw_len < 0 || raw_len > (0x7FFFFFFF : Int64) {
+    raise MetaError::Truncated(0)
+  }
+  let total = data.length()
+  if total < COL_HEADER {
+    raise MetaError::Truncated(total)
+  }
+  if col_read_u32(data, 0) != COL_MAGIC {
+    raise MetaError::BadMagic
+  }
+  let version = col_read_u32(data, 4)
+  if version != COL_VERSION {
+    raise MetaError::BadVersion(version)
+  }
+  let count = col_read_u32(data, 8).reinterpret_as_int()
+  if count < 0 {
+    raise MetaError::Truncated(8)
+  }
+  let raw_lens : Array[Int32] = []
+  let comp_lens : Array[Int32] = []
+  let mut h = 12
+  let mut i = 0
+  while i < COL_SECTIONS {
+    let rl = col_read_u32(data, h).reinterpret_as_int()
+    let cl = col_read_u32(data, h + 4).reinterpret_as_int()
+    if rl < 0 || cl < 0 {
+      raise MetaError::Truncated(h)
+    }
+    raw_lens.push(rl)
+    comp_lens.push(cl)
+    h = h + 8
+    i = i + 1
+  }
+  let mut payload_at = COL_HEADER
+  let sections : Array[Bytes] = []
+  i = 0
+  while i < COL_SECTIONS {
+    let rl = raw_lens[i]
+    let cl = comp_lens[i]
+    let stored = if cl == 0 { rl } else { cl }
+    if stored > total - payload_at {
+      raise MetaError::Truncated(payload_at)
+    }
+    let packed = slice(data, payload_at, payload_at + stored)
+    payload_at = payload_at + stored
+    let raw = if cl == 0 {
+      packed
+    } else {
+      lz_decompress(packed, rl.to_int64())
+    }
+    if raw.length() != rl {
+      raise MetaError::Truncated(payload_at)
+    }
+    sections.push(raw)
+    i = i + 1
+  }
+  if payload_at != total {
+    raise MetaError::Truncated(payload_at)
+  }
+  if count == 0 {
+    if raw_len != 0 {
+      raise MetaError::Truncated(0)
+    }
+    return []
+  }
+  let flags = sections[0]
+  let offs = sections[1]
+  let tss = sections[2]
+  let keysec = sections[3]
+  let vlens = sections[4]
+  let values = sections[5]
+  let flag_bytes = (count + 7) / 8
+  if flags.length() < flag_bytes {
+    raise MetaError::Truncated(0)
+  }
+  let key_end = keysec.length()
+  let (nkeys_u, kp0) = col_read_uvarint(keysec, 0, key_end)
+  let mut kp = kp0
+  if nkeys_u > (1 : UInt64) << 24 {
+    raise MetaError::Truncated(kp)
+  }
+  let nkeys = nkeys_u.to_int()
+  let dict : Array[Bytes] = []
+  let mut ki = 0
+  while ki < nkeys {
+    let (klen_u, np) = col_read_uvarint(keysec, kp, key_end)
+    kp = np
+    if klen_u > (1 : UInt64) << 24 || klen_u.to_int() > key_end - kp {
+      raise MetaError::Truncated(kp)
+    }
+    let klen = klen_u.to_int()
+    dict.push(slice(keysec, kp, kp + klen))
+    kp = kp + klen
+    ki = ki + 1
+  }
+  let out : FixedArray[Byte] = FixedArray::make(raw_len.to_int(), b'\x00')
+  let limit = raw_len.to_int()
+  let mut op = 0
+  let mut fp = 0
+  let mut offp = 0
+  let mut tsp = 0
+  let mut vlenp = 0
+  let mut vpos = 0
+  let mut offset : UInt64 = 0
+  let mut ts : Int64 = 0
+  let mut idx = 0
+  while idx < count {
+    let is_delete = (flags.at(idx / 8).to_int() & (1 << (idx % 8))) != 0
+    let (off_v, nop) = col_read_uvarint(offs, offp, offs.length())
+    offp = nop
+    if idx == 0 {
+      offset = off_v
+    } else {
+      offset = offset + off_v
+    }
+    let (ts_v, ntp) = col_read_uvarint(tss, tsp, tss.length())
+    tsp = ntp
+    if idx == 0 {
+      ts = col_zigzag_decode(ts_v)
+    } else {
+      ts = ts + col_zigzag_decode(ts_v)
+    }
+    let (key_v, nkp) = col_read_uvarint(keysec, kp, key_end)
+    kp = nkp
+    if key_v >= nkeys.to_uint64() {
+      raise MetaError::Truncated(kp)
+    }
+    let key = dict[key_v.to_int()]
+    let (vlen_v, nvp) = col_read_uvarint(vlens, vlenp, vlens.length())
+    vlenp = nvp
+    if vlen_v > (0x7FFFFFFF : UInt64) {
+      raise MetaError::Truncated(vlenp)
+    }
+    let vlen = vlen_v.to_int()
+    if vlen > values.length() - vpos {
+      raise MetaError::Truncated(vpos)
+    }
+    let klen = key.length()
+    let body_len = 25 + klen + vlen
+    if body_len + 8 > limit - op {
+      raise MetaError::Truncated(op)
+    }
+    out.unsafe_write_uint32_le(op, body_len.reinterpret_as_uint())
+    let body = op + 4
+    out[body] = if is_delete { (1 : Byte) } else { (0 : Byte) }
+    out.unsafe_write_uint64_le(body + 1, offset)
+    out.unsafe_write_uint64_le(body + 9, ts.reinterpret_as_uint64())
+    out.unsafe_write_uint32_le(body + 17, klen.reinterpret_as_uint())
+    out.unsafe_write_uint32_le(body + 21, vlen.reinterpret_as_uint())
+    out.blit_from_bytes(body + 25, key, 0, klen)
+    out.blit_from_bytes(body + 25 + klen, values, vpos, vlen)
+    let crc = crc32_fixed_range(out, body, body + 25 + klen + vlen)
+    out.unsafe_write_uint32_le(body + 25 + klen + vlen, crc)
+    op = body + body_len + 4
+    vpos = vpos + vlen
+    idx = idx + 1
+    fp = fp + 1
+  }
+  if fp != count || op != limit || vpos != values.length() {
+    raise MetaError::Truncated(op)
+  }
+  Bytes::from_fixedarray(out, len=limit)
+}

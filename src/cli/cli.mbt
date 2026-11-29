@@ -342,7 +342,9 @@
 ///   import <dir> <file>              replay records from a portable file
 ///   compact <dir>                    rewrite the directory with live keys
 ///   compact-expired <dir> <ttl>      rewrite with live keys, dropping expired ones
-///   compress <dir> [rle|lzss]        compress rolled-over segments
+///   compress <dir> [columnar|rle|lzss]
+///                                    compress rolled-over segments (default
+///                                    columnar: per-column LZSS)
 ///   tier <dir> <cold-dir> [--warm N] [--dry-run] [--json]
 ///                                    hot/warm/cold tiering: compress rolled
 ///                                    segments, move the oldest ones into
@@ -4023,8 +4025,9 @@ fn cmd_compact_expired(dir : String, ttl : String) -> Unit raise @io.IoError {
 
 ///|
 /// Compress every rolled-over (non-active) segment in place. The active segment
-/// keeps growing, so it is left uncompressed. `algo` is `rle` or `lzss`
-/// (default).
+/// keeps growing, so it is left uncompressed. `algo` is `columnar` (default),
+/// `rle` or `lzss`. `columnar` falls back to LZSS when the row stream does not
+/// parse or the column frame would not be smaller.
 fn cmd_compress(
   dir : String,
   algo : String,
@@ -4034,12 +4037,18 @@ fn cmd_compress(
     1
   } else if algo == "lzss" || algo == "lz" {
     2
+  } else if algo == "columnar" || algo == "col" {
+    3
   } else {
     raise @io.IoError::Invalid("unknown compression algorithm: " + algo)
   }
   run_locked(dir, true, () => {
     if dry_run {
-      let would = @backend_native.count_compressible_segments(dir, ROLL_SIZE)
+      let would = @backend_native.count_compressible_segments(
+        dir,
+        ROLL_SIZE,
+        algo=a,
+      )
       println("would compress " + would.to_string() + " segments")
     } else {
       let n = @backend_native.compress_log_dir(dir, ROLL_SIZE, algo=a)
@@ -19340,7 +19349,7 @@ fn dispatch(args : Array[String]) -> Unit raise @io.IoError {
       cmd_tier(args[2], args[3], warm, dry, json)
     }
   } else if cmd == "compress" {
-    let mut algo = "lzss"
+    let mut algo = "columnar"
     let mut dry = false
     let mut i = 3
     while i < args.length() {

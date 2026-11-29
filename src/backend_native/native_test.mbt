@@ -683,6 +683,77 @@ test "compress_log_dir compresses rolled segments and they reopen read-only" {
 }
 
 ///|
+test "columnar compress round-trips a multi-segment store (3.3)" {
+  let dir = "/tmp/moonlog_compress_columnar"
+  ignore(@backend_native.ensure_dir(dir))
+  clean_dir(dir)
+  let log : @log.Log[
+    @backend_native.NativeFileLog,
+    @backend_native.NativeFileLog,
+  ] = @log.Log::new((1000 : Int64), base => {
+    @backend_native.open_segment_in_dir(dir, base) catch {
+      _ => panic()
+    }
+  })
+  let mut i = 0
+  while i < 200 {
+    let value = b"level=info service=orders host=h1 message=user login completed ok " +
+      i.to_string().to_bytes()
+    ignore(
+      log.append(b"orders", value, (1700000000000 : Int64) + i.to_int64()) catch {
+        _ => panic()
+      },
+    )
+    i = i + 1
+  }
+  assert_true(log.segment_count() >= 2)
+  @backend_native.flush_meta(dir, log) catch {
+    _ => panic()
+  }
+  for seg in log.segments {
+    seg.writer.close()
+  }
+  let lz = @backend_native.compress_log_dir(dir, (1000 : Int64), algo=2) catch {
+    _ => panic()
+  }
+  assert_true(lz >= 1)
+  // A later columnar pass upgrades every LZSS segment in place, and a second
+  // columnar pass is a no-op (nothing is rewritten).
+  let packed = @backend_native.compress_log_dir(dir, (1000 : Int64), algo=3) catch {
+    _ => panic()
+  }
+  assert_true(packed >= 1)
+  let again = @backend_native.compress_log_dir(dir, (1000 : Int64), algo=3) catch {
+    _ => panic()
+  }
+  assert_eq(again, 0)
+  let reopened = @backend_native.open_log_dir(dir, (1000 : Int64)) catch {
+    _ => panic()
+  }
+  assert_eq(reopened.count(), 200)
+  let recs = reopened.scan() catch { _ => panic() }
+  assert_eq(recs.length(), 200)
+  assert_eq(recs[0].key, b"orders")
+  assert_true(recs[0].value.has_prefix(b"level=info service=orders"))
+  let report = reopened.verify()
+  match report.first_bad_checksum {
+    Some(_) => panic()
+    None => ()
+  }
+  let mut columnar_segments = 0
+  for seg in reopened.segments {
+    if seg.is_compressed() && seg.comp_algo() == 3 {
+      columnar_segments = columnar_segments + 1
+    }
+  }
+  assert_true(columnar_segments >= 1)
+  for seg in reopened.segments {
+    seg.writer.close()
+  }
+  clean_dir(dir)
+}
+
+///|
 test "flush_meta persists the key index and reopen reads it back" {
   let dir = "/tmp/moonlog_keystore"
   ignore(@backend_native.ensure_dir(dir))
