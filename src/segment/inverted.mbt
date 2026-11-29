@@ -232,6 +232,7 @@ pub fn[W, R : @io.LogReader] Segment::build_inv_index(
     inv_add(fields, kb.to_bytes(), idx)
   })
   self.inv_index = Some({ terms, fields, sorted_terms: [], })
+  self.inv_mode = 0
 }
 
 ///|
@@ -240,7 +241,10 @@ pub fn[W, R : @io.LogReader] Segment::ensure_inv_index(
   self : Segment[W, R],
 ) -> Unit raise @io.IoError {
   match self.inv_index {
-    Some(_) => ()
+    // A fields-only/terms-only sidecar load is a half index: a caller that
+    // asks for the full index rebuilds it rather than silently missing one
+    // table.
+    Some(_) => if self.inv_mode != 0 { self.build_inv_index() }
     None => self.build_inv_index()
   }
 }
@@ -559,8 +563,8 @@ fn inv_decode_table(
 }
 
 ///|
-/// Parse a sidecar produced by `encode`, validating magic, version and CRC.
-pub fn decode_inv_index(data : Bytes) -> InvIndex raise @core.MetaError {
+/// Validate sidecar magic/version/CRC and return the body end.
+fn inv_validate(data : Bytes) -> Int32 raise @core.MetaError {
   let total = data.length()
   if total < INV_HEADER + 4 {
     raise @core.MetaError::Truncated(total)
@@ -580,10 +584,88 @@ pub fn decode_inv_index(data : Bytes) -> InvIndex raise @core.MetaError {
   if expected != actual {
     raise @core.MetaError::BadCrc(expected, actual)
   }
+  body_end
+}
+
+///|
+/// Advance past a front-coded table without building keys or postings. Field
+/// queries only need the second table; skipping the term table this way avoids
+/// allocating hundreds of thousands of term keys per query (3.2: a 200k-record
+/// store spent ~700ms just materializing term maps before filtering fields).
+fn inv_skip_table(
+  data : Bytes,
+  pos : Int32,
+  body_end : Int32,
+) -> Int32 raise @core.MetaError {
+  let count = meta_u32(data, pos).reinterpret_as_int()
+  if count < 0 {
+    raise @core.MetaError::Truncated(pos)
+  }
+  let mut p = pos + 4
+  let mut prev_len : Int32 = 0
+  let mut i = 0
+  while i < count {
+    let (shared, p1) = inv_read_varint(data, p, body_end)
+    if shared < 0 || shared > prev_len {
+      raise @core.MetaError::Truncated(p1)
+    }
+    let (slen, p2) = inv_read_varint(data, p1, body_end)
+    if p2 > body_end || slen < 0 || slen > body_end - p2 {
+      raise @core.MetaError::Truncated(p2)
+    }
+    let p3 = p2 + slen
+    let (n, p4) = inv_read_varint(data, p3, body_end)
+    if n < 0 || n > INV_MAX_POSTINGS {
+      raise @core.MetaError::Truncated(p4)
+    }
+    let mut dp = p4
+    let mut j = 0
+    while j < n {
+      let (_, np) = inv_read_varint(data, dp, body_end)
+      dp = np
+      j = j + 1
+    }
+    prev_len = shared + slen
+    p = dp
+    i = i + 1
+  }
+  p
+}
+
+///|
+/// Parse a sidecar produced by `encode`, validating magic, version and CRC.
+pub fn decode_inv_index(data : Bytes) -> InvIndex raise @core.MetaError {
+  let body_end = inv_validate(data)
   let (p1, terms) = inv_decode_table(data, 8, body_end)
   let (p2, fields) = inv_decode_table(data, p1, body_end)
   if p2 != body_end {
     raise @core.MetaError::Truncated(p2)
   }
   { terms, fields, sorted_terms: [], }
+}
+
+///|
+/// Decode only the field-column table (query `--indexed`): the term table is
+/// skipped without allocating keys or postings. The caller marks the segment
+/// fields-only so a later term lookup reloads the other half.
+pub fn decode_inv_fields(data : Bytes) -> InvIndex raise @core.MetaError {
+  let body_end = inv_validate(data)
+  let p1 = inv_skip_table(data, 8, body_end)
+  let (p2, fields) = inv_decode_table(data, p1, body_end)
+  if p2 != body_end {
+    raise @core.MetaError::Truncated(p2)
+  }
+  { terms: @hashmap.HashMap::HashMap([]), fields, sorted_terms: [], }
+}
+
+///|
+/// Decode only the term table (`search --inverted`): the field-column table is
+/// not parsed.
+pub fn decode_inv_terms(data : Bytes) -> InvIndex raise @core.MetaError {
+  let body_end = inv_validate(data)
+  let (p1, terms) = inv_decode_table(data, 8, body_end)
+  if p1 > body_end {
+    raise @core.MetaError::Truncated(p1)
+  }
+  { terms, fields: @hashmap.HashMap::HashMap([]), sorted_terms: [], }
 }

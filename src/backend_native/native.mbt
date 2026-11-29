@@ -844,10 +844,9 @@ fn load_segment_keys(
     Some(_) => seg.mark_meta_clean()
     None => ignore(seg.rebuild_index() catch { _ => 0 })
   }
-  // The inverted/field-column sidecar is optional: absence just means the
-  // index is rebuilt lazily on the first indexed query (and rewritten on the
-  // next flush).
-  load_segment_inv(dir, base, seg)
+  // The inverted/field-column sidecar is loaded lazily by an indexed query
+  // (3.2): eagerly decoding every segment made stats/writes pay ~700ms on a
+  // 200k-record store even when they never touched an index.
 }
 
 ///|
@@ -881,26 +880,41 @@ pub fn has_segment_inv(dir : String, base : UInt64) -> Bool {
 }
 
 ///|
-/// Load a segment's persisted inverted/field-column index into memory. A
-/// missing or invalid sidecar is fine — the index is rebuilt lazily on the
-/// first indexed query.
-fn load_segment_inv(
+/// Load one half of a segment's persisted inverted/field-column index:
+/// mode 0 = full, 1 = fields-only (query `--indexed`), 2 = terms-only
+/// (`search --inverted`). Returns false when the sidecar is absent or invalid;
+/// an invalid file is removed so the next indexed query rebuilds it.
+pub fn load_segment_inv_mode(
   dir : String,
   base : UInt64,
   seg : @segment.Segment[NativeFileLog, NativeFileLog],
-) -> Unit {
+  mode : Int32,
+) -> Bool {
   let ip = segment_inv_path(dir, base)
-  if file_exists(ip) {
-    let decoded = Some(@segment.decode_inv_index(read_file(ip))) catch {
-      _ => None
+  if !file_exists(ip) {
+    return false
+  }
+  let data = read_file(ip)
+  let decoded = try {
+    if mode == 1 {
+      Some(@segment.decode_inv_fields(data))
+    } else if mode == 2 {
+      Some(@segment.decode_inv_terms(data))
+    } else {
+      Some(@segment.decode_inv_index(data))
     }
-    match decoded {
-      Some(ix) => seg.inv_index = Some(ix)
-      // A sidecar written by an older sidecar version (v2 before 3.3's front
-      // coding) or one failing CRC cannot be used. Drop it so the next
-      // indexed query rebuilds and persists the current format instead of
-      // rebuilding on every run.
-      None => ignore(remove_file(ip))
+  } catch {
+    _ => None
+  }
+  match decoded {
+    Some(ix) => {
+      seg.inv_index = Some(ix)
+      seg.inv_mode = mode
+      true
+    }
+    None => {
+      ignore(remove_file(ip))
+      false
     }
   }
 }

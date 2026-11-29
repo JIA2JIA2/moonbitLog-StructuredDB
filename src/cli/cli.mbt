@@ -547,6 +547,45 @@ fn min_cursor_guard(dir : String) -> UInt64? {
 }
 
 ///|
+/// Load or build a segment's inverted index on demand. Mode 1 reads only the
+/// field-column table (`query --indexed`), mode 2 only the term table
+/// (`search --inverted`), mode 0 the full index. A sidecar is decoded only
+/// when the requested half is missing; otherwise the segment is rebuilt and
+/// persisted.
+fn ensure_seg_inv(
+  dir : String,
+  seg : @segment.Segment[
+    @backend_native.NativeFileLog,
+    @backend_native.NativeFileLog,
+  ],
+  mode : Int32,
+) -> Unit raise @io.IoError {
+  let satisfied = match seg.inv_index {
+    None => false
+    Some(_) =>
+      if mode == 0 {
+        seg.inv_mode == 0
+      } else if mode == 1 {
+        seg.inv_mode == 0 || seg.inv_mode == 1
+      } else {
+        seg.inv_mode == 0 || seg.inv_mode == 2
+      }
+  }
+  if satisfied {
+    return
+  }
+  if @backend_native.load_segment_inv_mode(dir, seg.base_offset, seg, mode) {
+    return
+  }
+  seg.ensure_inv_index()
+  match seg.inv_index {
+    Some(ix) =>
+      @backend_native.save_segment_inv(dir, seg.base_offset, ix.encode())
+    None => ()
+  }
+}
+
+///|
 
 ///|
 /// Partition unit in ms for `--partition day|hour|off` (0 = time partitioning
@@ -3534,10 +3573,19 @@ fn run_maintenance(
       }
       append_ttl_audit(dir, audit_policy, td, te, "maintain")
     }
-    // Build the inverted/field-column sidecars so indexed queries load them
-    // instead of rebuilding from data (3.2). Idempotent.
+    // Build missing inverted/field-column sidecars so indexed queries load
+    // them instead of rebuilding from data (3.2). An existing sidecar is left
+    // alone: sidecars are now loaded lazily, so rebuilding every segment here
+    // would undo that saving.
     for seg in log.segments {
-      seg.ensure_inv_index()
+      if !@backend_native.has_segment_inv(dir, seg.base_offset) {
+        seg.ensure_inv_index()
+        match seg.inv_index {
+          Some(ix) =>
+            @backend_native.save_segment_inv(dir, seg.base_offset, ix.encode())
+          None => ()
+        }
+      }
     }
     @backend_native.flush_meta(dir, log)
     close_log(log)
@@ -9133,18 +9181,8 @@ fn cmd_search(
           break
         }
         qg.check(seg.size)
-        seg.ensure_inv_index()
-        if !@backend_native.has_segment_inv(dir, seg.base_offset) {
-          match seg.inv_index {
-            Some(ix) =>
-              @backend_native.save_segment_inv(
-                dir,
-                seg.base_offset,
-                ix.encode(),
-              )
-            None => ()
-          }
-        }
+        // Terms half only: field columns are not needed by a keyword search.
+        ensure_seg_inv(dir, seg, 2)
         let seen : @hashmap.HashMap[UInt64, Bool] = @hashmap.HashMap::HashMap([])
         for tok in toks {
           // Prefix postings: the exact-token posting misses records holding
@@ -10273,21 +10311,8 @@ fn cmd_query(
           continue
         }
         qg.check(seg.size)
-        seg.ensure_inv_index()
-        // Persist the lazily built index so a later process loads the
-        // sidecar instead of rebuilding (atomic replace, safe under the
-        // shared reader lock).
-        if !@backend_native.has_segment_inv(dir, seg.base_offset) {
-          match seg.inv_index {
-            Some(ix) =>
-              @backend_native.save_segment_inv(
-                dir,
-                seg.base_offset,
-                ix.encode(),
-              )
-            None => ()
-          }
-        }
+        // Fields half only: `--indexed` probes field columns, not terms.
+        ensure_seg_inv(dir, seg, 1)
         // All AND conditions are pushed down: each produces a per-segment
         // posting union; an empty union means the segment cannot match, and
         // the shortest union becomes the candidate set (the remaining
@@ -10378,6 +10403,20 @@ fn cmd_query(
               match until_ts {
                 Some(t) => if r.timestamp > t { hit = false }
                 None => ()
+              }
+              if hit {
+                // `--contains` is a raw substring of the stored value, so it
+                // can reject a record before the expensive JSON/kv field
+                // flattening. Without this every scan parsed 200k values and
+                // a keyword filter took seconds; only the few candidates that
+                // actually contain the needle now reach schema_matches.
+                match contains_b {
+                  Some(c) =>
+                    if !@core.bytes_contains_ci(r.value, c) {
+                      hit = false
+                    }
+                  None => ()
+                }
               }
               if hit {
                 // ctx_value_fields also flattens JSON values (2.1), so
@@ -10531,6 +10570,15 @@ fn cmd_query(
         match until_ts {
           Some(t) => if rec.timestamp > t { hit = false }
           None => ()
+        }
+        if hit {
+          // Same raw-value prefilter as the indexed path: a keyword that is
+          // absent from the stored value can never match the parsed-field
+          // filter, so skip the field flattening for the vast majority.
+          match contains_b {
+            Some(c) => if !@core.bytes_contains_ci(rec.value, c) { hit = false }
+            None => ()
+          }
         }
         if hit {
           // Same as the indexed path: flatten JSON values so unified-schema

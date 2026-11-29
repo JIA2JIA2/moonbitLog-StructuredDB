@@ -37,7 +37,7 @@
 ### 存储治理（3.x）
 
 - **时间分区**：`--partition day|hour|off` 按事件时间桶自动滚动建段，单段大小由 `partition-policy --roll-size N`（`<dir>/PARTITION` 第二行）控制；策略持久化后所有写入路径自动沿用（含 `put-if`/`delete`/`import`，显式 `--partition` 仍可覆盖）；`partitions` 按天/小时汇总每桶段数、记录数与时间跨度。
-- **倒排 + 字段列索引**：段级 `.inv` sidecar（懒构建、原子落盘、CRC 校验），支持词级倒排、字段等值/范围 posting、中文 unigram；sidecar v6 使用 front coding + delta varint 压缩，字段列与查询过滤共用同一提取契约（`value_fields`：JSON 直写、容器包装、尾随 meta kv 全形态）。
+- **倒排 + 字段列索引**：段级 `.inv` sidecar（懒构建、原子落盘、CRC 校验），支持词级倒排、字段等值/范围 posting、中文 unigram；sidecar v6 使用 front coding + delta varint 压缩，字段列与查询过滤共用同一提取契约（`value_fields`：JSON 直写、容器包装、尾随 meta kv 全形态）。sidecar 按需加载且只解码查询需要的一半（`query --indexed` 只读字段表、`search --inverted` 只读 term 表，另一半跳过分配），`stats`/写入/普通扫描不再触碰索引；`--contains` 先用原始 value 做子串预过滤，避免为未命中记录解析 JSON/kv 字段。首次索引查询会懒构建缺失段的 sidecar（一次性，可先 `maintain` 预热）。实测 200k 记录/20 段：`search --inverted` 约 0.64s、`query --contains` 约 0.68s、字段组合 `--indexed` 约 0.77s（预热后约 0.61s）、`stats` 约 84ms、`scan` 约 4ms。
 - **段数据压缩**：`compress` 对已 roll 段做 LZSS/RLE，`stats` 报告实际磁盘占用（跟随冷层链接）。
 - **生命周期 TTL**：`<dir>/TTL` 支持 `default`/`service`/`level`/`prefix` 规则；`ttl-expire` 整段回收并写 `TTL_AUDIT`（含链式完整性校验）。仅 `default` 规则时用段级 `min_ts`/`max_ts` 判定整段过期，不再逐条扫描；过期清理只 unlink 整段、不重写数据，写锁时间与段数相关（实测 100k 记录 / 13 段约 55ms，期间并发 `put` 只等待该次清理并成功）。ingest 的源文件位置游标（`CURSOR.ingest-*` 及带 tail 的自定义游标）不参与日志 consumer guard，不会把已过期旧段误判为“未读”而保留。
 - **副本与高可用**：`replicate --follow` 增量镜像；`HA_STATE` 记录角色，`ha-failover`/`ha-watch`/`ha-rebalance` 支持受监督的自动切换；拒绝以 primary 为目标的正向同步，防 failover 后误删副本写入。

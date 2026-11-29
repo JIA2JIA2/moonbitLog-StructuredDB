@@ -30,6 +30,10 @@ pub(all) struct Segment[W, R] {
   mut ts_samples : Array[(UInt64, Int64)]
   mut fsync_dirty : Bool
   mut inv_index : InvIndex?
+  // 0 = full, 1 = fields-only, 2 = terms-only. Sidecars are loaded lazily and
+  // only the half a query needs (3.2), so a fields query never pays for the
+  // term table and vice versa.
+  mut inv_mode : Int32
 }
 
 ///|
@@ -82,6 +86,7 @@ pub fn[W, R] Segment::new_with_index_interval(
     ts_samples: [],
     fsync_dirty: true,
     inv_index: None,
+    inv_mode: 0,
   }
 }
 

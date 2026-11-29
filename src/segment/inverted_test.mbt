@@ -322,3 +322,46 @@ test "field columns carry container-wrapped JSON records" {
   seg.build_inv_index()
   assert_eq(seg.inv_field_postings(b"env", b"prod").length(), 1)
 }
+
+///|
+test "sidecar halves decode independently (3.2)" {
+  let store = @backend_mem.MemLog::new()
+  let seg : @segment.Segment[@backend_mem.MemLog, @backend_mem.MemLog] = @segment.Segment::new(
+    store,
+    store,
+    (0 : UInt64),
+  )
+  ignore(
+    seg.append(b"orders", b"level=error msg=db_down", (1 : Int64)) catch {
+      _ => panic()
+    },
+  )
+  ignore(
+    seg.append(b"payments", b"level=warn msg=slow", (2 : Int64)) catch {
+      _ => panic()
+    },
+  )
+  seg.build_inv_index()
+  let data = match seg.inv_index {
+    Some(ix) => ix.encode()
+    None => panic()
+  }
+  // Query --indexed reads fields without materializing the term table.
+  let fields_only = @segment.decode_inv_fields(data) catch { _ => panic() }
+  assert_eq(fields_only.terms.length(), 0)
+  match fields_only.fields.get(b"level=error") {
+    Some(arr) => assert_eq(arr, [0])
+    None => panic()
+  }
+  // search --inverted reads terms without the field columns.
+  let terms_only = @segment.decode_inv_terms(data) catch { _ => panic() }
+  assert_eq(terms_only.fields.length(), 0)
+  match terms_only.terms.get(b"error") {
+    Some(arr) => assert_eq(arr, [0])
+    None => panic()
+  }
+  // The full decoder remains the union of both halves.
+  let full = @segment.decode_inv_index(data) catch { _ => panic() }
+  assert_true(full.terms.length() > 0)
+  assert_true(full.fields.length() > 0)
+}
