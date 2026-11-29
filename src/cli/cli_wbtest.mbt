@@ -884,3 +884,22 @@ test "offline batch import streams across a chunk boundary (1.1)" {
   remove_tree(src)
   remove_tree(dir)
 }
+
+///|
+test "backlog threshold and byte alert scaling stay reachable (1.3)" {
+  // A threshold at/above capacity can never be crossed: clamp to capacity-1
+  // (or 0 for a one-line queue) so a full queue still alerts.
+  assert_eq(effective_backlog_threshold(5000, 50), 49)
+  assert_eq(effective_backlog_threshold(50, 100000), 50)
+  assert_eq(effective_backlog_threshold(1, 1), 0)
+  assert_eq(effective_backlog_threshold(0, 1), 0)
+  // Negative values pass through to the startup validation.
+  assert_eq(effective_backlog_threshold(-1, 10), -1)
+  // Byte alert is the same ratio over the byte budget, so a byte-full queue
+  // with few large lines does not hide the overload behind the line threshold.
+  assert_eq(scaled_alert_bytes(0, 50, 100), 0)
+  assert_eq(scaled_alert_bytes(1000, 0, 100), 0)
+  assert_eq(scaled_alert_bytes(1000, 50, 100), 500)
+  assert_eq(scaled_alert_bytes(100, 50000, 100000), 50)
+  assert_eq(scaled_alert_bytes(1, 1, 2), 0)
+}

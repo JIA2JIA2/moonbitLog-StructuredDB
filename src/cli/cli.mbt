@@ -7593,6 +7593,11 @@ struct HttpQueue {
   capacity : Int32
   batch : Int32
   alert_threshold : Int32
+  // Byte-budget alert threshold, scaled by the same ratio as the line
+  // threshold. Without it a queue whose lines are few but huge can hit the
+  // byte budget (429 backpressure) while `pending` never approaches the line
+  // threshold — overload with no backlog warning (1.3).
+  alert_bytes : Int64
   mut alerts : Int32
   // Backlog alert state machine: alert once when the backlog crosses the
   // threshold and resolve once when it drains, instead of printing on every
@@ -7684,34 +7689,90 @@ fn http_queue_enqueue(
 }
 
 ///|
+/// Effective backlog-alert threshold. A threshold at or above the line
+/// capacity can never be exceeded (`pending` never passes `capacity`), so an
+/// explicit `--backlog-alert 5000 --queue 50` used to silence the alert the
+/// requirement guarantees. Clamp to `capacity - 1` so a full queue still
+/// crosses it; negative values pass through for the startup validation.
+fn effective_backlog_threshold(requested : Int32, capacity : Int32) -> Int32 {
+  if requested < 0 {
+    return requested
+  }
+  let ceiling = if capacity > 1 { capacity - 1 } else { 0 }
+  if requested > ceiling {
+    ceiling
+  } else {
+    requested
+  }
+}
+
+///|
+/// Byte-budget alert threshold, scaled by the same ratio as the line
+/// threshold. Kept as a separate value because a queue can be nearly empty by
+/// line count and still full by bytes (large lines), which is exactly the
+/// overload shape the byte budget exists for.
+fn scaled_alert_bytes(
+  capacity_bytes : Int64,
+  threshold : Int32,
+  capacity : Int32,
+) -> Int64 {
+  if capacity_bytes <= (0 : Int64) || capacity <= 0 || threshold <= 0 {
+    return (0 : Int64)
+  }
+  let cap = capacity.to_int64()
+  let t = threshold.to_int64()
+  capacity_bytes / cap * t + capacity_bytes % cap * t / cap
+}
+
+///|
 /// Backlog alert state machine (1.3): one WARN/RESOLVED pair per episode.
 /// Called both after an enqueue and after a drain batch — the fast drain
 /// (M145: a full queue is consumed within one round) means a
 /// drain-boundary-only check never observes the backlog, so small queues
 /// never alerted even when full.
 fn http_backlog_check(q : HttpQueue) -> Unit {
-  if !q.backlog_active && q.pending > q.alert_threshold {
+  let over_lines = q.pending > q.alert_threshold
+  let over_bytes = q.capacity_bytes > (0 : Int64) &&
+    q.pending_bytes > q.alert_bytes
+  let over = over_lines || over_bytes
+  let bytes_note = if q.capacity_bytes > (0 : Int64) {
+    " / " + q.pending_bytes.to_string() + " bytes"
+  } else {
+    ""
+  }
+  let threshold_note = if q.capacity_bytes > (0 : Int64) {
+    " lines / " + q.alert_bytes.to_string() + " bytes"
+  } else {
+    ""
+  }
+  if !q.backlog_active && over {
     q.backlog_active = true
     q.backlog_since = now_ms()
     q.alerts = q.alerts + 1
     println(
       "WARN backlog " +
       q.pending.to_string() +
-      " lines (threshold " +
+      " lines" +
+      bytes_note +
+      " (threshold " +
       q.alert_threshold.to_string() +
+      threshold_note +
       "), peak " +
-      q.peak_pending.to_string(),
+      q.peak_pending.to_string() +
+      " lines",
     )
-  } else if q.backlog_active && q.pending <= q.alert_threshold {
+  } else if q.backlog_active && !over {
     q.backlog_active = false
     println(
       "RESOLVED backlog drained to " +
       q.pending.to_string() +
-      " lines after " +
+      " lines" +
+      bytes_note +
+      " after " +
       (now_ms() - q.backlog_since).to_string() +
       " ms (peak " +
       q.peak_pending.to_string() +
-      ")",
+      " lines)",
     )
   }
 }
@@ -8285,8 +8346,17 @@ fn handle_http_connection(
     }
     // A request larger than the whole queue can never be admitted, not even
     // when the queue is empty: tell the client to split it instead of letting
-    // it retry the same 429 forever.
-    if kept.length() > q.capacity {
+    // it retry the same 429 forever. The byte budget has the same shape: a
+    // single request over --queue-bytes used to get 429 "backlog full" on an
+    // empty queue, an unbreakable retry loop.
+    let mut kept_bytes : Int64 = 0
+    for line in kept {
+      kept_bytes = kept_bytes + line.length().to_int64()
+    }
+    let over_lines = kept.length() > q.capacity
+    let over_bytes = q.capacity_bytes > (0 : Int64) &&
+      kept_bytes > q.capacity_bytes
+    if over_lines || over_bytes {
       http_respond(
         conn,
         413,
@@ -8294,6 +8364,14 @@ fn handle_http_connection(
         kept.length().to_string() +
         ",\"capacity\":" +
         q.capacity.to_string() +
+        (if q.capacity_bytes > (0 : Int64) {
+          ",\"bytes\":" +
+          kept_bytes.to_string() +
+          ",\"capacity_bytes\":" +
+          q.capacity_bytes.to_string()
+        } else {
+          ""
+        }) +
         ",\"hint\":\"split into smaller batches\"}",
       )
       return
@@ -8303,10 +8381,7 @@ fn handle_http_connection(
     // restarts and a 202 always promises space under the storage share. The
     // drain path skips accounting (skip_quota).
     if kept.length() > 0 {
-      let mut incoming : Int64 = 0
-      for line in kept {
-        incoming = incoming + line.length().to_int64()
-      }
+      let incoming : Int64 = kept_bytes
       let rule = @core.quota_for_role(q.quota_rules, role_name)
       match quota_write_error(dir, rule, incoming) {
         Some(_) => {
@@ -8436,7 +8511,7 @@ fn cmd_http(
       }
     None => 256
   }
-  let backlog_alert_n = match backlog_alert {
+  let backlog_alert_req = match backlog_alert {
     Some(s) =>
       @string.parse_int(s) catch {
         _ => raise @io.IoError::Invalid("invalid backlog alert: " + s)
@@ -8454,9 +8529,26 @@ fn cmd_http(
       }
     }
   }
+  // A threshold at/above capacity can never be exceeded: clamp it so a full
+  // queue still raises the backlog warning (1.3). `--queue 1` got threshold 1
+  // from the default scaling and stayed silent even at peak 1.
+  let backlog_alert_n = effective_backlog_threshold(
+    backlog_alert_req, queue_cap_n,
+  )
+  if backlog_alert_n != backlog_alert_req && backlog_alert_req >= 0 {
+    println(
+      "WARN backlog alert " +
+      backlog_alert_req.to_string() +
+      " cannot trigger on a queue of " +
+      queue_cap_n.to_string() +
+      " lines; using " +
+      backlog_alert_n.to_string() +
+      " so a full queue still alerts",
+    )
+  }
   if queue_cap_n <= 0 ||
     batch_n <= 0 ||
-    backlog_alert_n < 0 ||
+    backlog_alert_req < 0 ||
     queue_bytes_n < (0 : Int64) {
     raise @io.IoError::Invalid(
       "queue and batch must be positive, backlog alert and queue bytes non-negative",
@@ -8501,6 +8593,7 @@ fn cmd_http(
     capacity: queue_cap_n,
     batch: batch_n,
     alert_threshold: backlog_alert_n,
+    alert_bytes: scaled_alert_bytes(queue_bytes_n, backlog_alert_n, queue_cap_n),
     alerts: 0,
     backlog_active: false,
     backlog_since: 0,
