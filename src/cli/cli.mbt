@@ -172,12 +172,15 @@
 ///                                    read-only, useful to validate a template
 ///                                    or JSON shape before wiring a source
 ///   bench-write <dir> <count> [--batch N] [--sync always|batch|never]
-///                [--prefix <p>] [--warmup N]
+///                [--prefix <p>] [--warmup N] [--target-qps N]
 ///                                    bulk-write benchmark: report the
 ///                                    write-path throughput (the final
 ///                                    durability flush is timed separately),
 ///                                    optionally after N warm-up records,
-///                                    then reopen and verify no record was lost
+///                                    then reopen and verify no record was
+///                                    lost; --target-qps turns the run into an
+///                                    acceptance check that exits 1 when the
+///                                    observed QPS misses the target
 ///   query <dir> [--since] [--until] [--level] [--level-min] [--level-max]
 ///              [--service] [--host] [--trace-id] [--contains]
 ///              [--where name=value] [--indexed] [--sort-by-time] [--json]
@@ -16479,6 +16482,7 @@ fn cmd_bench_write(
   sync_str : String?,
   warmup_str : String?,
   prefix : String,
+  target_qps_str : String?,
 ) -> Unit raise @io.IoError {
   let total = @string.parse_int64(count_str) catch {
     _ => raise @io.IoError::Invalid("invalid count: " + count_str)
@@ -16532,6 +16536,19 @@ fn cmd_bench_write(
     }
   } else {
     warmup_n
+  }
+  // Optional acceptance target (1.2): a throughput number the run must reach.
+  // 0 means "report only". Checked after the lossless verification, so a run
+  // reports both dimensions before exiting non-zero.
+  let target_qps : Int64 = match target_qps_str {
+    Some(s) =>
+      @string.parse_int64(s) catch {
+        _ => raise @io.IoError::Invalid("invalid target-qps: " + s)
+      }
+    None => (0 : Int64)
+  }
+  if target_qps < (0 : Int64) {
+    raise @io.IoError::Invalid("target-qps must be >= 0")
   }
   // 6.2 third pass: the benchmark writes through its own append loop, not
   // the quota-checked ingest paths — pre-check the estimated payload and
@@ -16619,6 +16636,7 @@ fn cmd_bench_write(
   )
   // Two-phase check: the writer closed the directory; reopening here proves
   // the batch persisted with no loss.
+  let mut lossless = true
   run_locked(dir, false, () => {
     let log = open_log(dir)
     let recs = log.scan() catch { _ => panic() }
@@ -16646,10 +16664,34 @@ fn cmd_bench_write(
       (if ok { "ok (no loss)" } else { "FAILED" }),
     )
     close_log(log)
-    if !ok {
-      raise @io.IoError::Invalid("bench-write verification failed")
-    }
+    lossless = ok
   })
+  // The acceptance target is checked only after the lossless verification, so
+  // one run reports both dimensions before exiting non-zero (1.2: a throughput
+  // number is only meaningful when nothing was lost).
+  let target_ok = target_qps <= (0 : Int64) || qps >= target_qps
+  if target_qps > (0 : Int64) {
+    println(
+      "target: " +
+      target_qps.to_string() +
+      " records/s -> " +
+      (if target_ok { "PASS" } else { "FAIL" }) +
+      " (observed " +
+      qps.to_string() +
+      " records/s)",
+    )
+  }
+  if !lossless {
+    raise @io.IoError::Invalid("bench-write verification failed")
+  }
+  if !target_ok {
+    raise @io.IoError::Invalid(
+      "bench-write below target QPS: " +
+      qps.to_string() +
+      " < " +
+      target_qps.to_string(),
+    )
+  }
 }
 
 ///|
@@ -17660,6 +17702,7 @@ fn dispatch(args : Array[String]) -> Unit raise @io.IoError {
       let mut batch : String? = (None : String?)
       let mut sync : String? = (None : String?)
       let mut warmup : String? = (None : String?)
+      let mut target_qps : String? = (None : String?)
       let mut prefix = "bench:"
       let mut i = 4
       while i < args.length() {
@@ -17673,13 +17716,18 @@ fn dispatch(args : Array[String]) -> Unit raise @io.IoError {
         } else if a == "--warmup" && i + 1 < args.length() {
           warmup = Some(args[i + 1])
           i = i + 1
+        } else if a == "--target-qps" && i + 1 < args.length() {
+          target_qps = Some(args[i + 1])
+          i = i + 1
         } else if a == "--prefix" && i + 1 < args.length() {
           prefix = args[i + 1]
           i = i + 1
+        } else if a.has_prefix("--") {
+          raise @io.IoError::Invalid("unknown bench-write option: " + a)
         }
         i = i + 1
       }
-      cmd_bench_write(args[2], args[3], batch, sync, warmup, prefix)
+      cmd_bench_write(args[2], args[3], batch, sync, warmup, prefix, target_qps)
     }
   } else if cmd == "search" {
     if args.length() < 4 {

@@ -235,8 +235,10 @@ pub fn[W : @io.LogWriter, R] Log::flush(
 /// Append several records in one call, returning their assigned offsets in the
 /// same order. Records are appended independently and each may roll the active
 /// segment; a mid-batch IO failure stops the batch but keeps the records
-/// already appended. Under `SyncPolicy::Batch` one `flush()` (an fsync of
-/// every segment) is issued at the end of the batch.
+/// already appended. The batch is one commit: under `SyncPolicy::Always` and
+/// `SyncPolicy::Batch` a single `flush()` (an fsync of every dirty segment) is
+/// issued at the end, instead of one fsync per record. That is the whole point
+/// of bulk ingest — per-record appends keep their own `Always` semantics.
 pub fn[W : @io.LogWriter, R] Log::append_batch(
   self : Log[W, R],
   records : Array[(Bytes, Bytes, Int64)],
@@ -244,10 +246,11 @@ pub fn[W : @io.LogWriter, R] Log::append_batch(
   let offsets : Array[UInt64] = []
   for rec in records {
     let (key, value, timestamp) = rec
-    offsets.push(self.append(key, value, timestamp))
+    offsets.push(self.append(key, value, timestamp, do_sync=false))
   }
-  if self.sync is SyncPolicy::Batch {
-    self.flush()
+  match self.sync {
+    SyncPolicy::Never => ()
+    _ => self.flush()
   }
   offsets
 }
@@ -300,15 +303,16 @@ pub fn[W : @io.LogWriter + @io.LogTruncate, R : @io.LogReader] Log::append_batch
   let ok = try {
     for rec in records {
       let (key, value, timestamp) = rec
-      offsets.push(self.append(key, value, timestamp))
+      offsets.push(self.append(key, value, timestamp, do_sync=false))
     }
     true
   } catch {
     _ => false
   }
   if ok {
-    if self.sync is SyncPolicy::Batch {
-      self.flush()
+    match self.sync {
+      SyncPolicy::Never => ()
+      _ => self.flush()
     }
     offsets
   } else {

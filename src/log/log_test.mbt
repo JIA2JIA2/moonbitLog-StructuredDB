@@ -703,6 +703,39 @@ test "sync policy Batch defers fsync to batch end or explicit flush" {
 }
 
 ///|
+test "append_batch is one commit under Always (1.2)" {
+  let counter : FlushCounter = { n: 0, }
+  let log : @log.Log[FlushSpy, FlushSpy] = @log.Log::new(
+    (1_000_000 : Int64),
+    base => spy_segment(counter, base),
+    sync=@log.SyncPolicy::Always,
+  )
+  let batch : Array[(Bytes, Bytes, Int64)] = [
+    (b"a", b"1", (0 : Int64)),
+    (b"b", b"2", (1 : Int64)),
+    (b"c", b"3", (2 : Int64)),
+  ]
+  let offsets = log.append_batch(batch) catch { _ => panic() }
+  assert_eq(offsets.length(), 3)
+  // The batch is one commit: one fsync at the tail, not one per record. A
+  // per-record fsync made bulk Always writes 335x slower (measured 756 vs
+  // 253k records/s at batch 1000).
+  assert_eq(counter.n, 1)
+  // A single append keeps the per-record Always contract.
+  ignore(log.append(b"d", b"4", (3 : Int64)) catch { _ => panic() })
+  assert_eq(counter.n, 2)
+  // Never still leaves durability to the OS at the batch tail.
+  let never_counter : FlushCounter = { n: 0, }
+  let never_log : @log.Log[FlushSpy, FlushSpy] = @log.Log::new(
+    (1_000_000 : Int64),
+    base => spy_segment(never_counter, base),
+    sync=@log.SyncPolicy::Never,
+  )
+  ignore(never_log.append_batch(batch) catch { _ => panic() })
+  assert_eq(never_counter.n, 0)
+}
+
+///|
 test "get_latest_at honours ttl while scan_live filters expired keys" {
   let log : @log.Log[@backend_mem.MemLog, @backend_mem.MemLog] = @log.Log::new(
     (1_000_000 : Int64),
