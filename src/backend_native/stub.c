@@ -308,6 +308,18 @@ int32_t moonlog_is_dir(moonbit_bytes_t path) {
 }
 
 MOONBIT_FFI_EXPORT
+int32_t moonlog_is_fifo(moonbit_bytes_t path) {
+  char *p = moonlog_c_path(path);
+  if (p == NULL) {
+    return 0;
+  }
+  struct stat st;
+  int r = stat(p, &st);
+  free(p);
+  return (r == 0 && S_ISFIFO(st.st_mode)) ? 1 : 0;
+}
+
+MOONBIT_FFI_EXPORT
 int32_t moonlog_write_file(moonbit_bytes_t path, moonbit_bytes_t data) {
   char *p = moonlog_c_path(path);
   if (p == NULL) {

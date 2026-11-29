@@ -1719,6 +1719,19 @@ pub fn mkfifo(path : String, mode : Int32) -> Bool {
 }
 
 ///|
+#borrow(path)
+extern "C" fn moonlog_is_fifo(path : Bytes) -> Int32 = "moonlog_is_fifo"
+
+///|
+/// Whether `path` is an existing named pipe. `--fifo` must not subscribe to a
+/// regular file: EOF would look like a closed writer and the same bytes would
+/// be re-read from offset 0 on every cycle, silently duplicating the file into
+/// the log forever.
+pub fn path_is_fifo(path : String) -> Bool {
+  moonlog_is_fifo(@utf8.encode(path)) == 1
+}
+
+///|
 /// Open `path` for reading, blocking until a writer appears (FIFO semantics);
 /// for regular files this opens immediately. Returns the fd or -1.
 pub fn open_read_blocking(path : String) -> Int32 {

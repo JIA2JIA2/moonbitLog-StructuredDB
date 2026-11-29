@@ -6350,6 +6350,12 @@ fn finish_parsed_fields(
 }
 
 ///|
+/// Chunk size for streaming an offline batch import. Memory stays bounded by
+/// this chunk plus the single unfinished line crossing its boundary, instead
+/// of the whole file (a multi-GB export used to be read in one allocation).
+const INGEST_CHUNK : Int64 = 4194304
+
+///|
 /// Read `[offset, current end)` of a file, or empty bytes when the file shrank
 /// below `offset` or cannot be opened.
 fn read_from(path : String, offset : Int64) -> Bytes {
@@ -6499,24 +6505,73 @@ fn cmd_ingest(
       }
     }
     if size > pos {
-      let data = read_from(file, pos)
-      let (lines, consumed) = split_complete_lines(data, !follow)
-      let (written, sampled, dup, fb, rate) = ingest_lines(
-        dir, lines, opts, dedup, false,
-      )
-      duplicates = duplicates + dup
-      sampled_out = sampled_out + sampled
-      sampled_rate = sampled_rate + rate
-      ts_fallback = ts_fallback + fb
-      total = total + written
-      pos = pos + consumed
-      tail = ingest_read_tail(file, pos)
-      @backend_native.save_named_cursor_tail(
-        dir,
-        cursor_name,
-        pos.reinterpret_as_uint64(),
-        tail,
-      )
+      if follow {
+        let data = read_from(file, pos)
+        let (lines, consumed) = split_complete_lines(data, false)
+        let (written, sampled, dup, fb, rate) = ingest_lines(
+          dir, lines, opts, dedup, false,
+        )
+        duplicates = duplicates + dup
+        sampled_out = sampled_out + sampled
+        sampled_rate = sampled_rate + rate
+        ts_fallback = ts_fallback + fb
+        total = total + written
+        pos = pos + consumed
+        tail = ingest_read_tail(file, pos)
+        @backend_native.save_named_cursor_tail(
+          dir,
+          cursor_name,
+          pos.reinterpret_as_uint64(),
+          tail,
+        )
+      } else {
+        // Offline batch imports can be arbitrarily large. Reading the whole
+        // remainder in one `read_at` made memory peak equal the file size (a
+        // multi-GB export OOMs the process). Stream fixed-size chunks and
+        // ingest every complete line as it arrives; only the trailing partial
+        // line rides into the next chunk, so memory stays bounded by the chunk
+        // plus one record. The final chunk includes the tail, since a batch
+        // file need not end in a newline.
+        let f = @backend_native.NativeFileLog::open_readonly(file) catch {
+          _ => raise @io.IoError::Invalid("cannot open source file: " + file)
+        }
+        let mut pending : Bytes = b""
+        let mut read_pos = pos
+        while read_pos < size {
+          let remaining = size - read_pos
+          let want = if remaining < INGEST_CHUNK {
+            remaining.to_int()
+          } else {
+            INGEST_CHUNK.to_int()
+          }
+          let chunk = f.read_at(read_pos, want) catch { _ => b"" }
+          if chunk.length() == 0 {
+            break
+          }
+          read_pos = read_pos + chunk.length().to_int64()
+          let data = pending + chunk
+          let at_end = read_pos >= size
+          let (lines, consumed) = split_complete_lines(data, at_end)
+          let (written, sampled, dup, fb, rate) = ingest_lines(
+            dir, lines, opts, dedup, false,
+          )
+          duplicates = duplicates + dup
+          sampled_out = sampled_out + sampled
+          sampled_rate = sampled_rate + rate
+          ts_fallback = ts_fallback + fb
+          total = total + written
+          pos = pos + consumed
+          pending = @core.slice(data, consumed.to_int(), data.length())
+          tail = ingest_read_tail(file, pos)
+          @backend_native.save_named_cursor_tail(
+            dir,
+            cursor_name,
+            pos.reinterpret_as_uint64(),
+            tail,
+          )
+        }
+        f.close()
+      }
     }
     if follow {
       @backend_native.sleep_ms(interval_ms)
@@ -7318,6 +7373,26 @@ fn sampling_filter_lines(
 }
 
 ///|
+/// `--fifo` subscribes to a named pipe. A regular file (or a directory) is not
+/// a stream: its EOF is indistinguishable from a closed writer, so the
+/// subscription loop reopens it and ingests the same bytes from offset 0 on
+/// every cycle — a mistyped path silently turns one file into an unbounded
+/// duplicate flood. Validate the source before the first blocking open so that
+/// mistake fails loudly instead of filling the directory.
+fn fifo_source_error(path : String) -> String? {
+  if !@backend_native.file_exists(path) {
+    return Some("source FIFO not found: " + path)
+  }
+  if @backend_native.path_is_dir(path) {
+    return Some("source is a directory: " + path)
+  }
+  if !@backend_native.path_is_fifo(path) {
+    return Some("source is not a FIFO (--fifo expects a named pipe): " + path)
+  }
+  None
+}
+
+///|
 /// Subscribe to a FIFO (named pipe): block until a writer appears, ingest the
 /// complete lines it writes until it closes, then wait for the next writer.
 /// A partially written trailing line is held until the following chunk.
@@ -7330,6 +7405,10 @@ fn cmd_ingest_fifo(
   opts : IngestOptions,
 ) -> Unit raise @io.IoError {
   @backend_native.install_shutdown_handler()
+  match fifo_source_error(path) {
+    Some(msg) => raise @io.IoError::Invalid(msg)
+    None => ()
+  }
   let dedup = match opts.dedup_field_bytes {
     Some(_) => Some(load_dedup(dir))
     None => None
@@ -7375,8 +7454,11 @@ fn cmd_ingest_fifo(
     // A writer that closes without a trailing newline still sent one final
     // record. The tail used to be held for "the next chunk" and then dropped
     // when the writer closed (or concatenated with the next writer's first
-    // line). Flush it as its own record on EOF instead.
-    if leftover.length() > 0 && !@backend_native.shutdown_requested() {
+    // line). Flush it as its own record on EOF instead. A shutdown that
+    // interrupts the blocking read also arrives here with bytes already
+    // consumed from the pipe: a pipe cannot be re-read, so dropping them
+    // would lose the producer's last line — flush regardless of the flag.
+    if leftover.length() > 0 {
       let (written, dropped, dup, fb, rate) = ingest_lines(
         dir,
         [leftover],

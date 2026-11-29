@@ -788,3 +788,99 @@ test "compact rewrites clear cursors, import keeps them (6.6)" {
   ignore(@backend_native.remove_file(blob))
   remove_tree(dir)
 }
+
+///|
+fn test_ingest_options() -> IngestOptions {
+  {
+    format: "lines",
+    key_bytes: b"log",
+    field_bytes: b"key",
+    key_field_explicit: false,
+    value_field_bytes: b"",
+    ts_field_bytes: (None : Bytes?),
+    template_bytes: (None : Bytes?),
+    batch_n: 256,
+    idempotent: false,
+    dedup_field_bytes: (None : Bytes?),
+    sampling: (None : @core.SamplingConfig?),
+    from_bytes: (None : Int64?),
+    schema: false,
+    clock_skew_ms: 0L,
+    clock_skew_field_bytes: (None : Bytes?),
+    mask: false,
+    mask_extra: [],
+    meta_bytes: (None : Bytes?),
+    partition_ms: 0L,
+    skip_quota: false,
+    skip_scope: false,
+    sync: @log.SyncPolicy::Never,
+  }
+}
+
+///|
+test "fifo source validation rejects non-pipes (1.1)" {
+  let base = "/tmp/moonlog-wbtest-fifo-source"
+  remove_tree(base)
+  ignore(@backend_native.ensure_dir(base))
+  let regular = base + "/regular.log"
+  @backend_native.write_file(regular, b"x\n") catch {
+    _ => ()
+  }
+  assert_eq(
+    fifo_source_error(regular),
+    Some("source is not a FIFO (--fifo expects a named pipe): " + regular),
+  )
+  assert_eq(fifo_source_error(base), Some("source is a directory: " + base))
+  let missing = base + "/missing"
+  assert_eq(
+    fifo_source_error(missing),
+    Some("source FIFO not found: " + missing),
+  )
+  let pipe = base + "/pipe"
+  assert_true(@backend_native.mkfifo(pipe, 438))
+  assert_eq(fifo_source_error(pipe), (None : String?))
+  // A regular file must never enter the subscription loop: every EOF would
+  // reopen it at offset 0 and duplicate the whole file forever.
+  remove_tree(base)
+}
+
+///|
+test "offline batch import streams across a chunk boundary (1.1)" {
+  let dir = "/tmp/moonlog-wbtest-ingest-stream"
+  let src = dir + "-src.log"
+  remove_tree(dir)
+  remove_tree(src)
+  ignore(@backend_native.ensure_dir(dir))
+  let line = "abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz\n"
+  // 63-byte lines: the 4MB chunk boundary cuts through a line, so a chunked
+  // reader must carry its tail into the next chunk instead of dropping it.
+  let full = INGEST_CHUNK.to_int() / 63 + 2
+  let sb = StringBuilder()
+  for i in 0..<full {
+    sb.write_string(line)
+    ignore(i)
+  }
+  sb.write_string("tail-without-newline")
+  @backend_native.write_file(src, @utf8.encode(sb.to_string())) catch {
+    _ => ()
+  }
+  cmd_ingest(dir, src, false, false, test_ingest_options(), None, None)
+  let log = @backend_native.open_log_dir(dir, 200)
+  assert_eq(log.next_offset().to_int(), full + 1)
+  close_log(log)
+  // The cursor advanced past every consumed byte, including the tail line.
+  assert_eq(
+    @backend_native.load_named_cursor(
+      dir,
+      ingest_cursor_name(src, (None : String?)),
+    ).to_int(),
+    @backend_native.file_size(src).to_int(),
+  )
+  // A replay of the same batch adds nothing.
+  cmd_ingest(dir, src, false, false, test_ingest_options(), None, None)
+  let log2 = @backend_native.open_log_dir(dir, 200)
+  assert_eq(log2.next_offset().to_int(), full + 1)
+  close_log(log2)
+  remove_tree(src)
+  remove_tree(dir)
+}
