@@ -126,6 +126,10 @@ let container_prefixes : Array[Bytes] = [
 /// are None; the first pair mapping to a slot wins.
 pub(all) struct SchemaFields {
   ts : Int64?
+  // Whether `ts` came from a parsable source timestamp. False means the source
+  // carried a ts field that could not be parsed and the value fell back to
+  // the arrival time — the silent case 2.3 must surface as ts_fallback.
+  ts_from_source : Bool
   level : Bytes?
   service : Bytes?
   host : Bytes?
@@ -325,25 +329,40 @@ pub fn level_word_from_syslog(v : Bytes) -> Bytes? {
 }
 
 ///|
+/// Whether a source timestamp value parses. `normalize_ts` signals failure by
+/// returning its fallback; use a sentinel no real log timestamp can equal so
+/// schema extraction can distinguish `ts=garbage` (arrival-time fallback) from
+/// a real event time, and count it as ts_fallback (2.3).
+fn ts_parsable(v : Bytes) -> Bool {
+  let sentinel : Int64 = -9223372036854775807L
+  normalize_ts(v, sentinel) != sentinel
+}
+
+///|
 /// Extract the six canonical fields from a parsed field set. Timestamp values
 /// are parsed as epoch milliseconds; an unparsable value falls back to
-/// `fallback`. Timestamps go through `normalize_ts` (any numeric precision
-/// or ISO-8601 zone offset). Each slot resolves in priority rounds instead of
-/// one shared first-match pass: ts consults event-time fields before OTel
-/// observed time; level consults word forms, then the OTel number, then
-/// syslog PRIORITY — so a record carrying both severity_text and
-/// severity_number normalizes to the word whatever the field order.
+/// `fallback` and `ts_from_source` is false. Timestamps go through
+/// `normalize_ts` (any numeric precision or ISO-8601 zone offset). Each slot
+/// resolves in priority rounds instead of one shared first-match pass: ts
+/// consults event-time fields before OTel observed time; level consults word
+/// forms, then the OTel number, then syslog PRIORITY — so a record carrying
+/// both severity_text and severity_number normalizes to the word whatever the
+/// field order.
 pub fn schema_from_fields(
   fields : Array[(Bytes, Bytes)],
   fallback : Int64,
 ) -> SchemaFields {
-  let ts_opt : Int64? = match find_value(fields, ts_names) {
+  let ts_raw : Bytes? = match find_value(fields, ts_names) {
+    Some(v) => Some(v)
+    None => find_value(fields, observed_ts_names)
+  }
+  let ts_opt : Int64? = match ts_raw {
     Some(v) => Some(normalize_ts(v, fallback))
-    None =>
-      match find_value(fields, observed_ts_names) {
-        Some(v) => Some(normalize_ts(v, fallback))
-        None => None
-      }
+    None => None
+  }
+  let ts_from_source = match ts_raw {
+    Some(v) => ts_parsable(v)
+    None => false
   }
   let level_opt : Bytes? = match find_value(fields, level_word_names) {
     Some(v) =>
@@ -366,6 +385,7 @@ pub fn schema_from_fields(
   }
   {
     ts: ts_opt,
+    ts_from_source,
     level: level_opt,
     service: find_value(fields, service_names),
     host: find_value(fields, host_names),

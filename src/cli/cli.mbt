@@ -6729,7 +6729,7 @@ fn schema_transform(
   fields : Array[(Bytes, Bytes)],
   fallback_ts : Int64,
   key_explicit : Bool,
-) -> (Bytes, Bytes, Int64?) {
+) -> (Bytes, Bytes, Int64?, Bool) {
   let f = @core.schema_from_fields(fields, fallback_ts)
   let k = match f.service {
     // The service name becomes the record key only when the caller did not
@@ -6758,7 +6758,7 @@ fn schema_transform(
   } else {
     v
   }
-  (k, v2, f.ts)
+  (k, v2, f.ts, f.ts_from_source)
 }
 
 ///|
@@ -7245,7 +7245,7 @@ fn ingest_lines(
         }
         while j < chunk_end {
           let (raw_k, raw_v, fields) = parse_ingest_line(lines[j], opts)
-          let (k, v, schema_ts) = if opts.schema {
+          let (k, v, schema_ts, schema_ts_source) = if opts.schema {
             schema_transform(
               raw_k,
               raw_v,
@@ -7254,7 +7254,7 @@ fn ingest_lines(
               opts.key_field_explicit,
             )
           } else {
-            (raw_k, raw_v, None)
+            (raw_k, raw_v, None, false)
           }
           if !scope_allows_key(scope, k) {
             record_scope_denied(dir, "ingest", k)
@@ -7327,7 +7327,11 @@ fn ingest_lines(
               None => v
             }
             let (raw_ts, ts_from_source) = match schema_ts {
-              Some(t) => (t, true)
+              // A schema ts field that failed to parse falls back to the
+              // arrival time; schema_from_fields reports that through
+              // ts_from_source so the run counts ts_fallback instead of
+              // silently claiming a source event time (2.3).
+              Some(t) => (t, schema_ts_source)
               None => ingest_timestamp(fields, opts, ts_base + j.to_int64())
             }
             // 2.3 clock-skew correction: a fixed offset (ms) applied to every
@@ -10512,12 +10516,12 @@ fn cmd_query(
           }
         }
         if hit {
-          // The limit check sits BEFORE the print/push and RETURNS on the
-          // tripping record: --limit 0 must yield zero records, and the old
-          // post-print placement leaked one row past the cap while a bare
-          // stop flag still let the tripping record through (4.6 fourth
-          // round). Later records short-circuit on stop at the loop head.
-          if max_hits >= 0 && hits >= max_hits {
+          // The cap can be applied while scanning only when arrival order is
+          // the output order. With --sort-by-time the earliest events may
+          // arrive last, so capping here returned the first N arrivals and
+          // dropped an older event that arrived later (2.3). Collect the whole
+          // window, sort, then take the head.
+          if !sort_by_time && max_hits >= 0 && hits >= max_hits {
             truncated = true
             stop = true
             return
@@ -10557,13 +10561,26 @@ fn cmd_query(
           }
         }
       })
-      for rec in collected {
+      // Apply --limit to the event-time order, not the arrival order: the
+      // collected window is complete here, so the head is the N earliest
+      // events regardless of when they arrived.
+      let total = collected.length()
+      let mut show = total
+      if max_hits >= 0 && total > max_hits {
+        truncated = true
+        show = max_hits
+      }
+      let mut k = 0
+      while k < show {
+        let rec = collected[k]
         if json {
           print_json_record(rec)
         } else {
           print_record(rec)
         }
+        k = k + 1
       }
+      hits = show
     }
     if json {
       eprintln(matches_summary(hits, truncated, max_hits))

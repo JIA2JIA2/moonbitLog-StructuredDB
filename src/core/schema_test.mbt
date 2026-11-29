@@ -638,3 +638,31 @@ test "schema aliases cover event time, server, component and content (2.2)" {
   assert_eq(@core.canonical_field(b"server"), 3)
   assert_eq(@core.canonical_field(b"content"), 5)
 }
+
+///|
+test "schema marks an unparsable source ts as fallback (2.3)" {
+  let good = @core.schema_from_fields(
+    @core.parse_kv_pairs(b"ts=2026-11-09T10:00:00Z"),
+    (7 : Int64),
+  )
+  match good.ts {
+    Some(_) => assert_true(good.ts_from_source)
+    None => panic()
+  }
+  let bad = @core.schema_from_fields(
+    @core.parse_kv_pairs(b"ts=garbage"),
+    (7 : Int64),
+  )
+  // The value falls back to the caller's arrival time, but the flag must say
+  // it did not come from the source so ingest counts ts_fallback.
+  match bad.ts {
+    Some(t) => assert_eq(t, (7 : Int64))
+    None => panic()
+  }
+  assert_true(!bad.ts_from_source)
+  let absent = @core.schema_from_fields([], (7 : Int64))
+  match absent.ts {
+    None => assert_true(!absent.ts_from_source)
+    Some(_) => panic()
+  }
+}

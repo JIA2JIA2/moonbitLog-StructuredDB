@@ -31,7 +31,7 @@
 
 - **结构化解析**：`--format json` 递归展平嵌套对象为点号字段，并容忍容器/CRI 前缀或尾随文本（定位第一个平衡 `{...}`，查询侧同样生效）；超过 2^53 的大整数（雪花 ID、纳秒时间戳）保留原始十进制文本，不再被 Double 舍入（如 `9007199254740993` 不再变成 `...992`），普通数字仍规范化（`1.0`→`1`、`1e3`→`1000`）以便时间戳解析；`--template` 为受限 Grok 子集（零依赖、线性回溯）：`<name>`/`<name:pattern>`，pattern 支持多 token（`\d+\.\d+\.\d+\.\d+`、`\d+-\d+-\d+ \d+:\d+:\d+,\d+`）、字符类/量词/非贪婪，`-` 作为缺失值不再整行丢弃；`parse-check` 离线校验，`--expect name[=value]` 做逐值准确率（不再只看字段数）。JSON 记录的 value 在查询侧自动展平（含包装前缀）；模板字段要参与结构化查询需 `--schema` 或 `--value-field`。
 - **统一 Schema**：`--schema` 将字段归一到时间戳/级别/服务名/主机/trace_id/消息六类，服务名提升为记录键，字段名大小写与 `.`/`-`/`_`/`@` 归一，并剥离 `resource`/`attributes`/`kubernetes`/`log`/`error` 等容器前缀；别名覆盖 `@timestamp`/`eventTime`/`created_at`、`level`/`loglevel`/`severity(_text/_number)`/`lvl`、`service(.name)`/`app`/`application`/`svc`/`component`、`host(.name)`/`hostname`/`server`/`machine`/`node`、`trace_id`/`trace.id`、`message`/`msg`/`log`/`body`/`text`/`content` 等；级别数字按字段口径归一（`severity_number` 用 OTel 1-24，`level`/`loglevel` 用 log4j/Python 10-60，`priority` 用 syslog 0-7）为 debug/info/warn/error/fatal 词形，`--level`/`--level-min` 与 `--indexed` 下推结果一致；服务/主机/trace_id 过滤大小写不敏感。
-- **时间规范化**：数字按位数识别精度，ISO-8601 支持日期、`T`/空格、可选秒、`.`/`,` 小数秒、`Z`/`±HH:MM`/`±HHMM`/`UTC` 等时区；`--clock-skew`/`--clock-skew-field` 补偿采集端漂移；`query --sort-by-time` 按事件时间排序。
+- **时间规范化**：数字按位数识别精度（s/ms/µs/ns），小数秒与 ISO-8601（日期、`T`/空格、可选秒、`.`/`,` 小数秒、`Z`/`±HH:MM`/`±HHMM`/`UTC` 等时区）统一归一到 UTC epoch 毫秒；`--clock-skew`/`--clock-skew-field` 补偿全局/逐记录采集端漂移；`query --sort-by-time` 按事件时间排序，`--limit` 在排序后截取（乱序到达时仍返回最早的 N 条，而不是最先到达的 N 条）；schema 时间戳不可解析而回退到到达时间时计入 `ts_fallback` 并在 ingest 摘要中提示。
 - **脱敏与富化**：`--mask` 在写入前掩码敏感字段名与已知令牌（`sk-`/`AKIA`/`ghp_`/`xox?-`）、Bearer/JWT、手机号、证件号、卡号、长 hex；`--meta` 追加部署元数据。
 
 ### 存储治理（3.x）
