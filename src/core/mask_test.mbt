@@ -145,3 +145,49 @@ test "mask_sensitive covers 18-digit numeric IDs and Luhn cards" {
     b"{\"card\":\"411*********1111\"}",
   )
 }
+
+///|
+test "mask handles compound secret names and CN mobile shapes (2.4)" {
+  // Compound field names: the secret suffix follows a separator, not a letter.
+  assert_eq(
+    @core.mask_sensitive(b"access_token=abcd1234", []),
+    b"access_token=[REDACTED]",
+  )
+  assert_eq(
+    @core.mask_sensitive(b"user_password=hunter2", []),
+    b"user_password=[REDACTED]",
+  )
+  assert_eq(
+    @core.mask_sensitive(b"db_password=secret123", []),
+    b"db_password=[REDACTED]",
+  )
+  assert_eq(
+    @core.mask_sensitive(b"client_secret=cs_abc", []),
+    b"client_secret=[REDACTED]",
+  )
+  assert_eq(
+    @core.mask_sensitive(b"refresh_token=rt_abc", []),
+    b"refresh_token=[REDACTED]",
+  )
+  assert_eq(
+    @core.mask_sensitive(b"x-api-key: abcd", []),
+    b"x-api-key: [REDACTED]",
+  )
+  // CN mobile shapes that were 13-digit or split runs before.
+  assert_eq(
+    @core.mask_sensitive(b"phone=+8613812345678", []),
+    b"phone=+86138****5678",
+  )
+  assert_eq(
+    @core.mask_sensitive(b"mobile=138-1234-5678", []),
+    b"mobile=138****5678",
+  )
+  assert_eq(
+    @core.mask_sensitive(b"intl 86 138 1234 5678 end", []),
+    b"intl 86 138****5678 end",
+  )
+  assert_eq(@core.mask_sensitive(b"8613812345678", []), b"86138****5678")
+  // Lookalikes must not be redacted (a non-secret counter / longer word).
+  assert_eq(@core.mask_sensitive(b"token_count=5", []), b"token_count=5")
+  assert_eq(@core.mask_sensitive(b"mytoken=abc", []), b"mytoken=abc")
+}

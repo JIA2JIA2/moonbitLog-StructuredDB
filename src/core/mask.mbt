@@ -1,8 +1,9 @@
 ///|
 let sensitive_names : Array[Bytes] = [
   b"password", b"passwd", b"pwd", b"secret", b"secret_key", b"token", b"api_key",
-  b"apikey", b"access_key", b"authorization", b"auth", b"credential", b"credentials",
-  b"session", b"session_id", b"sessionid", b"cookie", b"private_key",
+  b"apikey", b"api-key", b"access_key", b"access_token", b"refresh_token", b"client_secret",
+  b"authorization", b"auth", b"credential", b"credentials", b"session", b"session_id",
+  b"sessionid", b"cookie", b"private_key",
 ]
 
 ///|
@@ -36,6 +37,15 @@ fn is_word_c(c : Int32) -> Bool {
 }
 
 ///|
+/// Alphanumeric only: unlike `is_word_c`, an underscore is a separator. Field
+/// names like `user_password` / `access_token` / `db-password` are sensitive
+/// because the compound suffix is the secret name; `mytoken` still is not
+/// (the preceding byte is a letter).
+fn is_alnum_c(c : Int32) -> Bool {
+  (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+}
+
+///|
 fn is_token_c(c : Int32) -> Bool {
   is_word_c(c) || c == 45 || c == 46
 }
@@ -63,7 +73,10 @@ fn bytes_eq_ci(a : Bytes, b : Bytes) -> Bool {
 /// value, when present, is consumed. Returns None when this position is not
 /// such a field.
 fn field_value_start(b : Bytes, i : Int32, name : Bytes) -> Int32? {
-  if i > 0 && is_word_c(b.at(i - 1).to_int()) {
+  // `_` / `-` / `.` before the sensitive word are separators, not part of a
+  // longer identifier: `user_password`, `access_token` and `x-api-key` must
+  // match, while `mytoken` (letter before) must not.
+  if i > 0 && is_alnum_c(b.at(i - 1).to_int()) {
     return None
   }
   let n = name.length()
@@ -249,6 +262,89 @@ fn luhn_ok(value : Bytes, i : Int32, j : Int32) -> Bool {
 }
 
 ///|
+/// Match a CN mobile number starting at `i`, including `+86`/`86` country
+/// prefixes and `-`/space separators (`+86 138-1234-5678`, `8613812345678`).
+/// Returns the consumed length and the masked text (`138****5678`), or None.
+/// Without this, a `+86`-prefixed number is a 13-digit run and `138-1234-5678`
+/// is three short runs, both slipping past the plain 11-digit rule in clear.
+fn cn_mobile_at(value : Bytes, i : Int32) -> (Int32, Bytes)? {
+  let len = value.length()
+  if i > 0 && is_alnum_c(value.at(i - 1).to_int()) {
+    return None
+  }
+  let mut pos = i
+  let prefix = @buffer.Buffer::Buffer()
+  if pos < len && value.at(pos).to_int() == 43 {
+    if pos + 3 > len ||
+      value.at(pos + 1).to_int() != 56 ||
+      value.at(pos + 2).to_int() != 54 {
+      return None
+    }
+    prefix.write_bytes(b"+86")
+    pos = pos + 3
+  } else if pos + 3 <= len &&
+    value.at(pos).to_int() == 56 &&
+    value.at(pos + 1).to_int() == 54 &&
+    value.at(pos + 2).to_int() == 49 {
+    prefix.write_bytes(b"86")
+    pos = pos + 2
+  }
+  let mut had_sep = false
+  if prefix.length() > 0 && pos < len {
+    let c = value.at(pos).to_int()
+    if c == 32 || c == 45 {
+      had_sep = true
+      pos = pos + 1
+    }
+  }
+  if pos + 2 > len {
+    return None
+  }
+  let d0 = value.at(pos).to_int()
+  let d1 = value.at(pos + 1).to_int()
+  if d0 != 49 || d1 < 51 || d1 > 57 {
+    return None
+  }
+  let digits = @buffer.Buffer::Buffer()
+  digits.write_byte(value.at(pos))
+  digits.write_byte(value.at(pos + 1))
+  pos = pos + 2
+  let mut count = 2
+  while count < 11 {
+    if pos >= len {
+      return None
+    }
+    let c = value.at(pos).to_int()
+    if is_digit_c(c) {
+      digits.write_byte(c.to_byte())
+      pos = pos + 1
+      count = count + 1
+    } else if (c == 32 || c == 45) &&
+      count > 2 &&
+      pos + 1 < len &&
+      is_digit_c(value.at(pos + 1).to_int()) {
+      pos = pos + 1
+    } else {
+      return None
+    }
+  }
+  // A longer digit run is an id/order number, not a phone.
+  if pos < len && is_digit_c(value.at(pos).to_int()) {
+    return None
+  }
+  let d = digits.to_bytes()
+  let out = @buffer.Buffer::Buffer()
+  out.write_bytes(prefix.to_bytes())
+  if had_sep {
+    out.write_byte((32 : Byte))
+  }
+  out.write_bytes(slice(d, 0, 3))
+  out.write_bytes(b"****")
+  out.write_bytes(slice(d, 7, 11))
+  Some((pos - i, out.to_bytes()))
+}
+
+///|
 /// Mask sensitive content in a log value before it is written (2.4). Single
 /// scan, no regex engine; every byte that is not part of a match is copied
 /// verbatim. A `name=value` segment whose field name is in the built-in
@@ -346,7 +442,19 @@ pub fn mask_sensitive(value : Bytes, extra : Array[Bytes]) -> Bytes {
         continue
       }
     }
-    // 4. numeric/hex runs
+    // 4. CN mobile in plain, +86/86-prefixed and separated shapes
+    let c0 = value.at(i).to_int()
+    if c0 == 43 || c0 == 49 || c0 == 56 {
+      match cn_mobile_at(value, i) {
+        Some((consumed, masked)) => {
+          out.write_bytes(masked)
+          i = i + consumed
+          continue
+        }
+        None => ()
+      }
+    }
+    // 5. numeric/hex runs
     if is_hex_c(value.at(i).to_int()) {
       let prev_hex = i > 0 && is_hex_c(value.at(i - 1).to_int())
       if !prev_hex {

@@ -1521,6 +1521,56 @@ fn ctx_field_value(value : Bytes, names : Array[Bytes]) -> Bytes? {
 }
 
 ///|
+/// Mask/enrichment decoration for the direct write paths (`put` and
+/// `put-batch`). `ingest`/`http` already merged the directory MASK/META
+/// policies; leaving the direct writers untouched let `put key "token=..."`
+/// land the secret in clear even with `mask-policy on` (2.4).
+struct WriteDecoration {
+  mask_on : Bool
+  mask_fields : Array[Bytes]
+  meta : Bytes?
+}
+
+///|
+fn load_write_decoration(
+  dir : String,
+  mask_flag : Bool,
+  mask_fields_str : String?,
+  meta_str : String?,
+) -> WriteDecoration raise @io.IoError {
+  let (pol_on, pol_fields) = load_mask_policy(dir)
+  let fields : Array[Bytes] = []
+  for b in pol_fields {
+    fields.push(b)
+  }
+  match mask_fields_str {
+    Some(s) =>
+      for b in csv_to_bytes_list(s) {
+        fields.push(b)
+      }
+    None => ()
+  }
+  let meta = match meta_str {
+    Some(s) => Some(parse_meta_pairs(s))
+    None => load_meta_policy(dir)
+  }
+  { mask_on: pol_on || mask_flag, mask_fields: fields, meta, }
+}
+
+///|
+fn decorate_value(v : Bytes, d : WriteDecoration) -> Bytes {
+  let masked = if d.mask_on {
+    @core.mask_sensitive(v, d.mask_fields)
+  } else {
+    v
+  }
+  match d.meta {
+    Some(m) => if masked.length() == 0 { m } else { masked + b" " + m }
+    None => masked
+  }
+}
+
+///|
 fn cmd_put(
   dir : String,
   key : String,
@@ -1529,6 +1579,7 @@ fn cmd_put(
   idempotent : Bool,
   dedup_id : String?,
   partition : Int64,
+  decoration : WriteDecoration,
 ) -> Unit raise @io.IoError {
   let timestamp = match ts {
     Some(s) =>
@@ -1559,7 +1610,7 @@ fn cmd_put(
     let rule = active_quota_rule(dir)
     let kb = @utf8.encode(key)
     require_scope(dir, "put", kb)
-    let vb0 = @utf8.encode(value)
+    let vb0 = decorate_value(@utf8.encode(value), decoration)
     let vb = match uid {
       Some(u) => dedup_attach_uid(vb0, u)
       None => vb0
@@ -1651,6 +1702,7 @@ fn cmd_put_batch(
   dir : String,
   args : Array[String],
   batch_id : String?,
+  decoration : WriteDecoration,
 ) -> Unit raise @io.IoError {
   let n = args.length()
   run_locked(dir, true, () => {
@@ -1686,12 +1738,16 @@ fn cmd_put_batch(
     while i < n {
       if args[i] == "--batch-id" && i + 1 < n {
         i = i + 2
+      } else if args[i] == "--mask" {
+        i = i + 1
+      } else if (args[i] == "--mask-fields" || args[i] == "--meta") && i + 1 < n {
+        i = i + 2
       } else if i + 1 >= n {
         raise @io.IoError::Invalid("put-batch needs key/value pairs")
       } else {
         let kb = @utf8.encode(args[i])
         require_scope(dir, "put-batch", kb)
-        let vb = @utf8.encode(args[i + 1])
+        let vb = decorate_value(@utf8.encode(args[i + 1]), decoration)
         incoming = incoming + (kb.length() + vb.length()).to_int64()
         recs.push((kb, vb, now_ms()))
         i = i + 2
@@ -17101,6 +17157,9 @@ fn dispatch(args : Array[String]) -> Unit raise @io.IoError {
       let mut idempotent = false
       let mut dedup_id : String? = (None : String?)
       let mut partition_str : String? = (None : String?)
+      let mut mask = false
+      let mut mask_fields : String? = (None : String?)
+      let mut meta_str : String? = (None : String?)
       let mut i = 5
       while i < args.length() {
         if args[i] == "--ts" && i + 1 < args.length() {
@@ -17114,6 +17173,14 @@ fn dispatch(args : Array[String]) -> Unit raise @io.IoError {
         } else if args[i] == "--partition" && i + 1 < args.length() {
           partition_str = Some(args[i + 1])
           i = i + 1
+        } else if args[i] == "--mask" {
+          mask = true
+        } else if args[i] == "--mask-fields" && i + 1 < args.length() {
+          mask_fields = Some(args[i + 1])
+          i = i + 1
+        } else if args[i] == "--meta" && i + 1 < args.length() {
+          meta_str = Some(args[i + 1])
+          i = i + 1
         }
         i = i + 1
       }
@@ -17121,7 +17188,22 @@ fn dispatch(args : Array[String]) -> Unit raise @io.IoError {
         Some(s) => parse_partition(s)
         None => load_partition_policy(args[2])
       }
-      cmd_put(args[2], args[3], args[4], ts, idempotent, dedup_id, partition)
+      let decoration = load_write_decoration(
+        args[2],
+        mask,
+        mask_fields,
+        meta_str,
+      )
+      cmd_put(
+        args[2],
+        args[3],
+        args[4],
+        ts,
+        idempotent,
+        dedup_id,
+        partition,
+        decoration,
+      )
     }
   } else if cmd == "put-if" {
     if args.length() < 6 {
@@ -17134,16 +17216,34 @@ fn dispatch(args : Array[String]) -> Unit raise @io.IoError {
       println(USAGE)
     } else {
       let mut batch_id : String? = (None : String?)
+      let mut mask = false
+      let mut mask_fields : String? = (None : String?)
+      let mut meta_str : String? = (None : String?)
       let mut i = 3
       while i < args.length() {
         if args[i] == "--batch-id" && i + 1 < args.length() {
           batch_id = Some(args[i + 1])
           i = i + 2
+        } else if args[i] == "--mask" {
+          mask = true
+          i = i + 1
+        } else if args[i] == "--mask-fields" && i + 1 < args.length() {
+          mask_fields = Some(args[i + 1])
+          i = i + 2
+        } else if args[i] == "--meta" && i + 1 < args.length() {
+          meta_str = Some(args[i + 1])
+          i = i + 2
         } else {
           i = i + 1
         }
       }
-      cmd_put_batch(args[2], args, batch_id)
+      let decoration = load_write_decoration(
+        args[2],
+        mask,
+        mask_fields,
+        meta_str,
+      )
+      cmd_put_batch(args[2], args, batch_id, decoration)
     }
   } else if cmd == "delete" {
     if args.length() < 4 {
