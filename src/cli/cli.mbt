@@ -278,7 +278,14 @@
 ///                                    ops panel for daily inspection (5.5):
 ///                                    volume/error histogram, per-bucket
 ///                                    latency trend (p50/p95/p99), window
-///                                    totals, dimension breakdown;
+///                                    totals, dimension breakdown; levels
+///                                    normalize through the unified schema
+///                                    (severity_number/PRIORITY fold onto the
+///                                    band word, so one level is one
+///                                    dimension), --service matches the
+///                                    service value verbatim (checkout-api
+///                                    and checkout_api stay distinct), and an
+///                                    empty window prints a no-data line;
 ///                                    --since/--until drills into a
 ///                                    historical incident window
 ///   anomalies <dir> [--baseline sec] [--recent sec] [--since ms] [--until ms]
@@ -12272,13 +12279,26 @@ fn cmd_dashboard(
           return
         }
         let fields = ctx_value_fields(rec.value)
-        let svc = match ctx_field_from_pairs(fields, service_names) {
+        // Unified schema (2.2) normalizes severity_number/PRIORITY onto the
+        // band word and resolves container-prefixed service names. The panel
+        // used to read only the literal level field, so severity_number=17
+        // showed up as a separate dimension named "17" next to the same
+        // level spelled ERROR in another record.
+        let sf = @core.schema_from_fields(fields, (0 : Int64))
+        let svc = match sf.service {
           Some(s) => s
-          None => rec.key
+          None =>
+            match ctx_field_from_pairs(fields, service_names) {
+              Some(s) => s
+              None => rec.key
+            }
         }
         match service_b {
           Some(sb) =>
-            if !ctx_name_eq(svc, sb) && !ctx_name_eq(rec.key, sb) {
+            // Service values compare verbatim (case-insensitive), not
+            // through the field-name squash: checkout-api and checkout_api
+            // are different services and must not merge.
+            if !ctx_bytes_eq_ci(svc, sb) && !ctx_bytes_eq_ci(rec.key, sb) {
               return
             }
           None => ()
@@ -12300,7 +12320,10 @@ fn cmd_dashboard(
             }
           None => bucket_last_ts.set(label, rec.timestamp)
         }
-        let level_v = ctx_field_from_pairs(fields, level_names)
+        let level_v : Bytes? = match sf.level {
+          Some(l) => Some(l)
+          None => ctx_field_from_pairs(fields, level_names)
+        }
         let is_err = match level_v {
           Some(l) => @core.level_rank(follow_lower_ascii(l)) >= 3
           None => match_needle(rec.value, b"error", true)
@@ -12659,6 +12682,9 @@ fn cmd_dashboard(
         ") ===",
       )
       println("volume & errors:")
+      if labels.length() == 0 {
+        println("(no records in window)")
+      }
       for label in labels {
         let t = match bucket_total.get(label) {
           Some(c) => c
