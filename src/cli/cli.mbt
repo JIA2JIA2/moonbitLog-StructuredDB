@@ -329,6 +329,11 @@
 ///                                    empty token/scope, whitespace or
 ///                                    newlines in a field, and duplicate
 ///                                    names/tokens are refused at add/init
+///   quota <dir> [--json] [--recalc]
+///                                    show per-tenant write/storage/
+///                                    query-concurrent/retain-days quotas
+///                                    from <dir>/QUOTA; --recalc refreshes
+///                                    the storage ledgers after compaction
 ///   backup <dir> <dst> [--json]      copy a snapshot into dst (incremental
 ///                                    when dst already holds an earlier backup)
 ///   restore <src> <dst> [--json]     materialize a backup into dst (rejects
@@ -16559,6 +16564,7 @@ fn active_quota_rule(dir : String) -> @core.QuotaRule? raise @io.IoError {
 fn sanitize_role_name(role : Bytes) -> String {
   let raw = bytes_to_string(role)
   let sb = StringBuilder()
+  let mut changed = false
   for ch in raw {
     let c = ch.to_int()
     if (c >= 48 && c <= 57) ||
@@ -16569,15 +16575,30 @@ fn sanitize_role_name(role : Bytes) -> String {
       c == 46 {
       sb.write_char(ch)
     } else {
+      changed = true
       sb.write_char('_')
     }
   }
-  let out = sb.to_string()
+  let mut out = sb.to_string()
   if out.length() == 0 {
-    "_"
-  } else {
-    out
+    out = "_"
   }
+  if out.length() > 100 {
+    out = out.substring(start=0, end=100)
+  }
+  // Two role names that differ only in characters replaced by '_'
+  // (`a/b` vs `a_b`) used to share one QUOTA_STATE ledger and one QLOCK slot
+  // family, so one tenant's write window and concurrency cap throttled the
+  // other. A stable suffix over the original bytes keeps them apart; names
+  // that were already filename-safe keep their old path (no ledger reset).
+  if changed {
+    let mut h : Int64 = 5381
+    for b in role {
+      h = (h * 33 + b.to_int64()) % 1000000007
+    }
+    out = out + "-" + h.to_string()
+  }
+  out
 }
 
 ///|
@@ -16751,13 +16772,17 @@ fn quota_write_error(
   }
   if r.storage_bytes >= 0 {
     let used = quota_storage_used(dir, r)
-    if used + incoming > r.storage_bytes {
+    // Avoid the overflowing `used + incoming` sum; compare with the
+    // remaining share instead.
+    if used > r.storage_bytes || incoming > r.storage_bytes - used {
       audit_log(dir, bytes_to_string(r.role), "quota", "deny", "storage-bytes")
       return Some(
         "storage quota exceeded for role '" +
         bytes_to_string(r.role) +
-        "': " +
-        (used + incoming).to_string() +
+        "': used " +
+        used.to_string() +
+        " + incoming " +
+        incoming.to_string() +
         " > " +
         r.storage_bytes.to_string() +
         " payload bytes in scope (compact or raise storage-bytes; `quota --recalc` refreshes the ledger)",
@@ -16771,8 +16796,10 @@ fn quota_write_error(
       return Some(
         "write quota exceeded for role '" +
         bytes_to_string(r.role) +
-        "': " +
-        (usage.used + incoming).to_string() +
+        "': used " +
+        usage.used.to_string() +
+        " + incoming " +
+        incoming.to_string() +
         " > " +
         r.write_bytes.to_string() +
         " bytes this window (slow down or raise write-bytes)",

@@ -143,6 +143,18 @@ test "write window resets on age-out and gates by bytes" {
 }
 
 ///|
+test "write quota comparison cannot overflow past the cap (6.2)" {
+  // A ledger near i64 max with a huge incoming must still be rejected: the
+  // old `used + incoming <= limit` wrapped negative and admitted it.
+  let u : @core.QuotaUsage = { window_start: 0, used: 9223372036854775800L, }
+  assert_false(@core.quota_write_allows(u, 9223372036854775807L, 100L))
+  // Exact remaining budget is admitted, one byte over is not.
+  let v : @core.QuotaUsage = { window_start: 0, used: 90L, }
+  assert_true(@core.quota_write_allows(v, 100L, 10L))
+  assert_false(@core.quota_write_allows(v, 100L, 11L))
+}
+
+///|
 test "quota usage encode/parse roundtrip" {
   let u : @core.QuotaUsage = { window_start: 1700000000000L, used: 123456L, }
   match @core.parse_quota_usage(@core.encode_quota_usage(u)) {

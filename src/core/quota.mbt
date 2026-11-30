@@ -216,7 +216,10 @@ pub fn quota_write_allows(
   if limit < 0 {
     true
   } else {
-    u.used + incoming <= limit
+    // Compare against the remaining budget instead of summing first: a huge
+    // `incoming` (or a ledger near i64 max) could wrap `u.used + incoming`
+    // negative and slip past the cap.
+    u.used <= limit && incoming <= limit - u.used
   }
 }
 
