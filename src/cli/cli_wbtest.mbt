@@ -1650,3 +1650,14 @@ test "robot webhook body errcode decides delivery (5.4)" {
   assert_false(notify_errcode_zero(b"not json"))
   assert_false(notify_errcode_zero(b""))
 }
+
+///|
+test "utf8 validation accepts valid sequences and rejects truncated ones (6.6)" {
+  let zh = @utf8.encode("中")
+  assert_eq(utf8_seq_len_at(zh, 0), 3)
+  // A truncated multi-byte sequence is invalid and must be escaped rather
+  // than copied raw (a raw byte made the JSONL unparseable).
+  assert_eq(utf8_seq_len_at(@core.slice(zh, 0, 1), 0), 0)
+  assert_eq(utf8_seq_len_at(@utf8.encode("🚀"), 0), 4)
+  assert_eq(utf8_seq_len_at(@utf8.encode("ok"), 0), 1)
+}

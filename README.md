@@ -69,7 +69,7 @@
 - **操作审计**：`AUDIT` JSONL 留痕（ts/actor/action/decision/target）覆盖查询、导出、删除、配置变更与服务启动（`http`/`serve`），越权/配额拒绝记 deny；`audit` 支持查询、`--verify`、`--rotate`；每行 `prev` CRC32 链式完整性，删行/改行可被抓出，轮转文件也按其 `.head` 尾部锚点校验；`--verify` 在坏行、断链或锚点不符时退出码为 1，可直接用于脚本巡检；达到阈值自动轮转。
 - **自监控**：`selfmon` 独立巡检磁盘水位、写入积压、采集延迟、采集停滞、查询失败率，输出 `STATUS=ok|warn|crit`、`--exit-code 0|1|2`、`--json` 全字段。测量不到（磁盘 stat 失败、writer 锁占用、损坏的 writer 快照）统一并入 `warn` 而不是假 `ok`；崩溃残留（陈旧快照且 `pending>0`）即使低于积压阈值也告警；计数/时长阈值 `<=0` 自动回退默认，避免永久告警或静默关闭失败率窗口；阈值可用 `SELFMON/thresholds` 持久化。
 - **备份与恢复**：`backup`/`restore` 全量携带段、sidecar、MANIFEST、RBAC/TTL/QUOTA/PARTITION/SCHEMA/TIER/MASK/META、`SELFMON/thresholds`、审计文件与 `BATCHES`，支持增量（配置/审计随源删除同步收敛）；`restore` 有完整性门禁（缺段/大小不符/manifest 未列段/目标非空均拒绝）且恢复校验失败时退出 1；`drill` 一键演练逐条对账全部记录（不再只抽查首尾）并字节对账配置/索引 sidecar/审计链/幂等账本，失败时 `status=fail` 且退出 1。
-- **归档导出与合规删除**：`export-jsonl` 支持结构化过滤导出（`text|base64`，`--json` 机读报告）；`purge` 先导出留存副本 → tombstone → compact → 验证 0 残留，全库空前缀需 `--all`。
+- **归档导出与合规删除**：`export-jsonl` 支持结构化过滤导出（`text|base64`，`--json` 机读报告）；text 模式对非法 UTF-8 字节转义为 `\u00XX`，输出始终可被 JSON 解析器读取（`base64` 无损），大导出流式写临时文件并在成功后原子替换；`purge` 先流式导出留存副本（可解析 JSONL），再 tombstone → compact → 验证 0 残留，验证失败退出 1。prefix 带边界：`proj-a` 不会误删 `proj-ab/...` 或 `proj-a-public`（显式 `/`、`:`、`-`、`_`、`.` 结尾保留纯前缀语义）；全库空 prefix 需 `--all`。
 - **维护工具**：`fsck`（fast 段级 CRC / 全量解码，`--fix` 隔离 `.corrupt` 并截断 torn tail）、`maintain`、`serve`、`merge`/`prune-*`/`compact*`/`recover`、`stats`/`partitions`、`tier-policy`/`schema-policy`。
 - **工程化**：property/fuzz 随机截断与损坏恢复测试、`moon bench` 基准、GitHub Actions CI（工具链、`fmt --check`、`.mbti` 快照、bench 阈值四重门禁）。
 

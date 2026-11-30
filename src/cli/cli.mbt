@@ -381,13 +381,20 @@
 ///                                    write records as JSON Lines with
 ///                                    filters --prefix/--match/--from/--until
 ///                                    --level/--service/--host/--trace-id;
-///                                    a cross-scope prefix is denied
+///                                    a cross-scope prefix is denied; text
+///                                    mode always emits parseable JSON
+///                                    (invalid UTF-8 bytes become \u00XX,
+///                                    base64 is the lossless choice); large
+///                                    exports stream to a temp file and are
+///                                    renamed into place on success
 ///   purge <dir> <prefix> [--into <file>] [--json]
-///                                    compliance erase (6.6): retention copy
-///                                    -> batch tombstones -> physical compact
-///                                    -> verify 0 remaining; scoped roles may
-///                                    only erase their own prefix, and an
-///                                    empty prefix needs --all (unscoped only)
+///                                    compliance erase (6.6): streamed,
+///                                    parseable retention copy -> batch
+///                                    tombstones -> physical compact -> verify
+///                                    0 remaining (status=fail exits 1); the
+///                                    prefix needs a boundary (proj-a does
+///                                    not erase proj-ab/...); an empty prefix
+///                                    needs --all (unscoped only)
 ///   import <dir> <file>              replay records from a portable file
 ///   compact <dir>                    rewrite the directory with live keys
 ///   compact-expired <dir> <ttl>      rewrite with live keys, dropping expired ones
@@ -4729,11 +4736,69 @@ fn b64_encode(data : Bytes) -> Bytes {
 }
 
 ///|
+/// Length of a well-formed UTF-8 sequence starting at `i` (1..4), or 0 when
+/// the bytes are not valid UTF-8 (overlong, surrogate, out-of-range or a
+/// truncated/invalid continuation).
+fn utf8_seq_len_at(data : Bytes, i : Int32) -> Int32 {
+  let n = data.length()
+  let b0 = data.at(i).to_int()
+  if b0 < 128 {
+    return 1
+  }
+  let cont = fn(b : Int32) -> Bool { b >= 128 && b <= 191 }
+  if b0 >= 194 && b0 <= 223 {
+    if i + 1 < n && cont(data.at(i + 1).to_int()) {
+      2
+    } else {
+      0
+    }
+  } else if b0 >= 224 && b0 <= 239 {
+    if i + 2 < n {
+      let b1 = data.at(i + 1).to_int()
+      let b2 = data.at(i + 2).to_int()
+      if !cont(b1) || !cont(b2) {
+        0
+      } else if b0 == 224 && b1 < 160 {
+        0
+      } else if b0 == 237 && b1 > 159 {
+        0
+      } else {
+        3
+      }
+    } else {
+      0
+    }
+  } else if b0 >= 240 && b0 <= 244 {
+    if i + 3 < n {
+      let b1 = data.at(i + 1).to_int()
+      let b2 = data.at(i + 2).to_int()
+      let b3 = data.at(i + 3).to_int()
+      if !cont(b1) || !cont(b2) || !cont(b3) {
+        0
+      } else if b0 == 240 && b1 < 144 {
+        0
+      } else if b0 == 244 && b1 > 143 {
+        0
+      } else {
+        4
+      }
+    } else {
+      0
+    }
+  } else {
+    0
+  }
+}
+
+///|
 /// Write `data` as a JSON string literal (with surrounding quotes) to `out`.
 /// In text mode quotes, backslashes and control characters are escaped and
-/// UTF-8 bytes pass through unchanged (output is valid JSON only when the
-/// bytes are UTF-8); in base64 mode the bytes are base64 encoded first,
-/// which is lossless for arbitrary binary.
+/// well-formed UTF-8 passes through unchanged; an invalid UTF-8 byte is
+/// emitted as `\u00XX` instead of being copied raw, so the output is ALWAYS
+/// parseable JSON (a text-mode export of a binary log value used to fail
+/// every JSON parser at the raw 0x80+ byte; the byte is preserved as a
+/// Latin-1 code point, while base64 mode remains the lossless choice for
+/// arbitrary binary). In base64 mode the bytes are base64 encoded first.
 fn write_json_string(out : @buffer.Buffer, data : Bytes, b64 : Bool) -> Unit {
   out.write_bytes(b"\"")
   if b64 {
@@ -4761,8 +4826,18 @@ fn write_json_string(out : @buffer.Buffer, data : Bytes, b64 : Bool) -> Unit {
         out.write_bytes(b"\\u00")
         out.write_bytes(@core.slice(HEX_DIGITS, b / 16, b / 16 + 1))
         out.write_bytes(@core.slice(HEX_DIGITS, b % 16, b % 16 + 1))
-      } else {
+      } else if b < 128 {
         out.write_bytes(@core.slice(data, i, i + 1))
+      } else {
+        let seq = utf8_seq_len_at(data, i)
+        if seq > 0 {
+          out.write_bytes(@core.slice(data, i, i + seq))
+          i = i + seq - 1
+        } else {
+          out.write_bytes(b"\\u00")
+          out.write_bytes(@core.slice(HEX_DIGITS, b / 16, b / 16 + 1))
+          out.write_bytes(@core.slice(HEX_DIGITS, b % 16, b % 16 + 1))
+        }
       }
       i = i + 1
     }
@@ -4865,7 +4940,16 @@ fn cmd_export_jsonl(
         "' is outside the role's data scope",
       )
     }
-    let buf = @buffer.Buffer::Buffer()
+    // Stream the export in bounded chunks: materializing every line in one
+    // Buffer made a long-retention export O(file size) in memory. Lines are
+    // appended to a temp file and renamed into place only after the whole
+    // pass succeeds, so a failed/aborted export never leaves a partial file
+    // that looks complete.
+    let tmp = file + ".tmp." + now_ms().to_string()
+    @backend_native.write_file(tmp, b"")
+    let mut buf = @buffer.Buffer::Buffer()
+    let mut chunk_rows = 0
+    let mut write_failed = false
     let mut count = 0
     log.for_each_while((0 : UInt64), log.next_offset(), rec => {
       if !scope_allows_key(scope, rec.key) {
@@ -4912,10 +4996,54 @@ fn cmd_export_jsonl(
       write_json_string(buf, rec.value, b64)
       buf.write_bytes(b"}\n")
       count = count + 1
-      true
+      chunk_rows = chunk_rows + 1
+      if chunk_rows >= 2048 {
+        chunk_rows = 0
+        let appended : Bool = match
+          (Some(@backend_native.append_file(tmp, buf.to_bytes())) catch {
+            _ => None
+          }) {
+          Some(_) => true
+          None => false
+        }
+        if appended {
+          buf = @buffer.Buffer::Buffer()
+          true
+        } else {
+          write_failed = true
+          false
+        }
+      } else {
+        true
+      }
     })
-    sg.raise_if_aborted()
-    @backend_native.write_file(file, buf.to_bytes())
+    if write_failed {
+      ignore(@backend_native.remove_file(tmp))
+      raise @io.IoError::Invalid("export write failed: " + file)
+    }
+    if chunk_rows > 0 {
+      let tail_ok : Bool = match
+        (Some(@backend_native.append_file(tmp, buf.to_bytes())) catch {
+          _ => None
+        }) {
+        Some(_) => true
+        None => false
+      }
+      if !tail_ok {
+        ignore(@backend_native.remove_file(tmp))
+        raise @io.IoError::Invalid("export write failed: " + file)
+      }
+    }
+    // Budget abort must not leave a partial file behind as a "completed"
+    // export.
+    match sg.abort {
+      Some(m) => {
+        ignore(@backend_native.remove_file(tmp))
+        raise @io.IoError::Invalid(m)
+      }
+      None => ()
+    }
+    ignore(@backend_native.rename_file(tmp, file))
     if json {
       // Machine-readable export report (M216): the verification facts a
       // consumer needs to assert on — how many records the file holds, the
@@ -5008,8 +5136,22 @@ fn cmd_purge(
     }
     let log = open_log(dir)
     let now = now_ms()
-    let buf = @buffer.Buffer::Buffer()
+    // The compliance copy is streamed to a temp file in bounded chunks: a
+    // subject can own a large share of the store, and buffering every matching
+    // line in memory made purging such a subject O(matched bytes). Nothing is
+    // erased until the copy is complete and renamed into place.
+    let export_tmp : String? = match into {
+      Some(file) => {
+        let t = file + ".tmp." + now.to_string()
+        @backend_native.write_file(t, b"")
+        Some(t)
+      }
+      None => None
+    }
+    let mut buf = @buffer.Buffer::Buffer()
     let mut exported = 0
+    let mut export_rows = 0
+    let mut export_failed = false
     let mut matched_records = 0
     let keys : Array[Bytes] = []
     let key_set : @hashmap.HashMap[Bytes, Int32] = @hashmap.HashMap::HashMap([])
@@ -5017,7 +5159,7 @@ fn cmd_purge(
     log.for_each_while((0 : UInt64), log.next_offset(), rec => {
       if !rec.is_delete() &&
         scope_allows_key(scope, rec.key) &&
-        bytes_has_prefix_cli(rec.key, pb) {
+        (pb.length() == 0 || scope_allows_key(Some(pb), rec.key)) {
         matched_records = matched_records + 1
         match into {
           Some(_) => {
@@ -5039,6 +5181,28 @@ fn cmd_purge(
             write_json_string(buf, rec.value, false)
             buf.write_bytes(b"}\n")
             exported = exported + 1
+            export_rows = export_rows + 1
+            if export_rows >= 2048 {
+              export_rows = 0
+              match export_tmp {
+                Some(t) => {
+                  let appended : Bool = match
+                    (Some(@backend_native.append_file(t, buf.to_bytes())) catch {
+                      _ => None
+                    }) {
+                    Some(_) => true
+                    None => false
+                  }
+                  if appended {
+                    buf = @buffer.Buffer::Buffer()
+                  } else {
+                    export_failed = true
+                    return false
+                  }
+                }
+                None => ()
+              }
+            }
           }
           None => ()
         }
@@ -5052,8 +5216,33 @@ fn cmd_purge(
       }
       true
     })
-    match into {
-      Some(file) => @backend_native.write_file(file, buf.to_bytes())
+    match export_tmp {
+      Some(t) => {
+        if !export_failed && export_rows > 0 {
+          let tail_ok : Bool = match
+            (Some(@backend_native.append_file(t, buf.to_bytes())) catch {
+              _ => None
+            }) {
+            Some(_) => true
+            None => false
+          }
+          if !tail_ok {
+            export_failed = true
+          }
+        }
+        if export_failed {
+          ignore(@backend_native.remove_file(t))
+          raise @io.IoError::Invalid("purge export write failed: " + t)
+        }
+        let dest = match into {
+          Some(file) => file
+          None => t
+        }
+        if !@backend_native.rename_file(t, dest) {
+          ignore(@backend_native.remove_file(t))
+          raise @io.IoError::Invalid("purge export write failed: " + dest)
+        }
+      }
       None => ()
     }
     // Erase: tombstone every matched key, then physically compact so the
@@ -5092,7 +5281,7 @@ fn cmd_purge(
     log.for_each_while((0 : UInt64), log.next_offset(), rec => {
       if !rec.is_delete() &&
         scope_allows_key(scope, rec.key) &&
-        bytes_has_prefix_cli(rec.key, pb) {
+        (pb.length() == 0 || scope_allows_key(Some(pb), rec.key)) {
         remaining = remaining + 1
       }
       true
@@ -5171,6 +5360,13 @@ fn cmd_purge(
       }
     }
     quota_recalc_storage_quiet(dir)
+    // A purge whose post-compaction sweep still finds a matching record is a
+    // failed compliance erase; the report says status=fail, but an automated
+    // erasure run also needs a non-zero exit so it cannot be recorded as
+    // successful.
+    if remaining != 0 {
+      @backend_native.exit_process(1)
+    }
   })
 }
 
