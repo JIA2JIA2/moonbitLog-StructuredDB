@@ -882,6 +882,33 @@ pub fn has_segment_inv(dir : String, base : UInt64) -> Bool {
 }
 
 ///|
+/// Whether a segment's index sidecar still describes the current data file.
+/// The active segment grows after its sidecar is written; without this check
+/// `search --inverted`/`query --indexed` silently missed every record appended
+/// after the sidecar's build (the AST term table had no new token, so the
+/// candidate set was non-empty from older rows and the linear fallback never
+/// ran). A rewritten/compressed/tiered data file also gets a newer mtime, so
+/// the stale sidecar is rebuilt once against the new logical records.
+pub fn segment_inv_fresh(dir : String, base : UInt64) -> Bool {
+  let ip = segment_inv_path(dir, base)
+  if !file_exists(ip) {
+    return false
+  }
+  let im = file_mtime_ns(ip)
+  let sm = file_mtime_ns(dir + "/" + @segment.segment_file_name(base))
+  im >= 0 && sm >= 0 && im >= sm
+}
+
+///|
+/// Delete only a segment's inverted/field-column sidecar. The active segment
+/// must not keep a persisted index (it would go stale on the next append);
+/// queries build it in memory while the segment keeps growing and the rolled
+/// segment gets a fresh sidecar on its first indexed query.
+pub fn remove_segment_inv(dir : String, base : UInt64) -> Unit {
+  ignore(remove_file(segment_inv_path(dir, base)))
+}
+
+///|
 /// Load one half of a segment's persisted inverted/field-column index:
 /// mode 0 = full, 1 = fields-only (query `--indexed`), 2 = terms-only
 /// (`search --inverted`). Returns false when the sidecar is absent or invalid;

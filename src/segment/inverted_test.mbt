@@ -238,6 +238,46 @@ test "tokenize emits UTF-8 character unigrams for CJK" {
 }
 
 ///|
+test "inverted token intersection narrows CJK and phrase candidates (4.1)" {
+  let store = @backend_mem.MemLog::new()
+  let seg : @segment.Segment[@backend_mem.MemLog, @backend_mem.MemLog] = @segment.Segment::new(
+    store,
+    store,
+    (0 : UInt64),
+  )
+  ignore(
+    seg.append(b"log", b"message=数据库连接失败", (1 : Int64)) catch {
+      _ => panic()
+    },
+  )
+  ignore(seg.append(b"log", b"数 据", (2 : Int64)) catch { _ => panic() })
+  ignore(
+    seg.append(b"log", b"user login completed", (3 : Int64)) catch {
+      _ => panic()
+    },
+  )
+  seg.build_inv_index()
+  let zh = @segment.tokenize(b"数据库", 16)
+  assert_eq(seg.inv_tokens_intersection_postings(zh), [0])
+  // 数/据 both occur in record 1 but are not adjacent; intersection returns it
+  // as a superset and the CLI's substring refinement rejects it.
+  assert_eq(
+    seg.inv_tokens_intersection_postings(@segment.tokenize(b"数据", 16)),
+    [0, 1],
+  )
+  assert_eq(
+    seg.inv_tokens_intersection_postings(@segment.tokenize(b"user login", 16)),
+    [2],
+  )
+  assert_eq(
+    seg
+    .inv_tokens_intersection_postings(@segment.tokenize(b"不存在", 16))
+    .length(),
+    0,
+  )
+}
+
+///|
 test "field columns normalize aliases, JSON and value case (3.2)" {
   let store = @backend_mem.MemLog::new()
   let seg : @segment.Segment[@backend_mem.MemLog, @backend_mem.MemLog] = @segment.Segment::new(

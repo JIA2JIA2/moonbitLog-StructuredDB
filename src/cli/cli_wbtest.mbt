@@ -953,6 +953,41 @@ test "HA probes a mounted but unreadable primary and fails over (3.5)" {
 }
 
 ///|
+test "inverted sidecar rebuilds after the active segment grows (4.1)" {
+  let dir = "/tmp/moonlog-wbtest-inv-fresh"
+  remove_tree(dir)
+  ignore(@backend_native.ensure_dir(dir))
+  let log = @backend_native.open_log_dir(dir, (1_000_000 : Int64))
+  ignore(log.append(b"r1", b"message=alpha", 1L))
+  @backend_native.flush_meta(dir, log)
+  let seg = log.segments[0]
+  ensure_seg_inv(dir, seg, 2, active=true)
+  match seg.inv_index {
+    Some(ix) => assert_true(ix.terms.get(b"alpha") is Some(_))
+    None => panic()
+  }
+  // Grow the same active segment after the sidecar was written; the next
+  // indexed search must not keep serving the old term table.
+  @backend_native.sleep_ms(2)
+  ignore(log.append(b"r2", b"message=beta 订单创建", 2L))
+  @backend_native.flush_meta(dir, log)
+  ensure_seg_inv(dir, seg, 2, active=true)
+  match seg.inv_index {
+    Some(ix) => {
+      assert_true(ix.terms.get(b"beta") is Some(_))
+      assert_true(ix.terms.get(b"订") is Some(_))
+    }
+    None => panic()
+  }
+  // The active segment never persists a sidecar; it is rebuilt per query.
+  assert_false(@backend_native.has_segment_inv(dir, seg.base_offset))
+  for s in log.segments {
+    s.writer.close()
+  }
+  remove_tree(dir)
+}
+
+///|
 fn test_ingest_options() -> IngestOptions {
   {
     format: "lines",

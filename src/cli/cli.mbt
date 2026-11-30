@@ -559,8 +559,9 @@ fn min_cursor_guard(dir : String) -> UInt64? {
 /// Load or build a segment's inverted index on demand. Mode 1 reads only the
 /// field-column table (`query --indexed`), mode 2 only the term table
 /// (`search --inverted`), mode 0 the full index. A sidecar is decoded only
-/// when the requested half is missing; otherwise the segment is rebuilt and
-/// persisted.
+/// when it is fresh; otherwise the segment is rebuilt. The active segment is
+/// rebuilt in memory (and its sidecar removed) on every use: it can grow
+/// between calls, and a persisted index would silently miss the new records.
 fn ensure_seg_inv(
   dir : String,
   seg : @segment.Segment[
@@ -568,7 +569,15 @@ fn ensure_seg_inv(
     @backend_native.NativeFileLog,
   ],
   mode : Int32,
+  active~ : Bool = false,
 ) -> Unit raise @io.IoError {
+  if active {
+    if @backend_native.has_segment_inv(dir, seg.base_offset) {
+      @backend_native.remove_segment_inv(dir, seg.base_offset)
+    }
+    seg.build_inv_index()
+    return
+  }
   let satisfied = match seg.inv_index {
     None => false
     Some(_) =>
@@ -580,10 +589,12 @@ fn ensure_seg_inv(
         seg.inv_mode == 0 || seg.inv_mode == 2
       }
   }
-  if satisfied {
+  let fresh = @backend_native.segment_inv_fresh(dir, seg.base_offset)
+  if satisfied && fresh {
     return
   }
-  if @backend_native.load_segment_inv_mode(dir, seg.base_offset, seg, mode) {
+  if fresh &&
+    @backend_native.load_segment_inv_mode(dir, seg.base_offset, seg, mode) {
     return
   }
   seg.ensure_inv_index()
@@ -3656,11 +3667,16 @@ fn run_maintenance(
       )
     }
     // Build missing inverted/field-column sidecars so indexed queries load
-    // them instead of rebuilding from data (3.2). An existing sidecar is left
-    // alone: sidecars are now loaded lazily, so rebuilding every segment here
-    // would undo that saving.
+    // them instead of rebuilding from data (3.2). The active segment is
+    // excluded: it can grow after this pass, and a persisted index would make
+    // the next indexed search miss the appended records. Remove any stale
+    // active sidecar left by an older version.
+    let n_segs = log.segment_count()
+    let mut si = 0
     for seg in log.segments {
-      if !@backend_native.has_segment_inv(dir, seg.base_offset) {
+      if si == n_segs - 1 {
+        @backend_native.remove_segment_inv(dir, seg.base_offset)
+      } else if !@backend_native.has_segment_inv(dir, seg.base_offset) {
         seg.ensure_inv_index()
         match seg.inv_index {
           Some(ix) =>
@@ -3668,6 +3684,7 @@ fn run_maintenance(
           None => ()
         }
       }
+      si = si + 1
     }
     @backend_native.flush_meta(dir, log)
     close_log(log)
@@ -9455,20 +9472,11 @@ fn cmd_search(
       }
   }
   let needle = @utf8.encode(text)
-  // Phrase (spaces) and non-ASCII (CJK) queries need substring refinement:
-  // the term index ANDs tokens, which does not imply adjacency or order, and
-  // CJK unigram tokens only narrow candidates. Refine candidates by the
-  // original substring (same semantics as the linear path) and fall back to a
-  // linear scan when the index yields no candidates (e.g. an old sidecar).
-  let mut refine = false
-  let mut ri = 0
-  while ri < needle.length() {
-    let c = needle.at(ri).to_int()
-    if c == 32 || c >= 128 {
-      refine = true
-    }
-    ri = ri + 1
-  }
+  // All inverted searches refine candidates by the original substring: the
+  // token index proves every query token occurs (and prefixes match), but not
+  // adjacency or order. CJK unigrams and spaced phrases now go through the
+  // index like ASCII words instead of falling back to a full linear scan; an
+  // empty candidate set still degrades to the linear path for old sidecars.
   let max_hits = match limit {
     Some(s) =>
       @string.parse_int(s) catch {
@@ -9489,7 +9497,7 @@ fn cmd_search(
     scanned: 0,
     segs: 0,
   }
-  if inverted && !refine {
+  if inverted {
     let toks = @segment.tokenize(@utf8.encode(text), 16)
     run_read_snapshot(dir, log => {
       let lo = match from {
@@ -9513,41 +9521,32 @@ fn cmd_search(
         }
         qg.check(seg.size)
         // Terms half only: field columns are not needed by a keyword search.
-        ensure_seg_inv(dir, seg, 2)
-        let seen : @hashmap.HashMap[UInt64, Bool] = @hashmap.HashMap::HashMap([])
-        for tok in toks {
-          // Prefix postings: the exact-token posting misses records holding
-          // the query only as a prefix of a longer token (`payment` vs
-          // `payments`), which made `--inverted` disagree with the linear
-          // substring search (4.1 third round).
-          for idx in seg.inv_term_prefix_postings(tok) {
-            let off = seg.base_offset + idx.to_uint64()
-            if off >= lo && off < hi {
-              seen.set(off, true)
-            }
+        ensure_seg_inv(dir, seg, 2, active=seg.next_offset == log.next_offset())
+        // Intersect the prefix postings of every query token (4.1): a record
+        // containing the phrase must contain all tokens. Prefix matching keeps
+        // `payment` → `payments`, and intersection keeps CJK `数据库` from
+        // selecting every record that merely shares one common character.
+        let cands : Array[UInt64] = []
+        for idx in seg.inv_tokens_intersection_postings(toks) {
+          let off = seg.base_offset + idx.to_uint64()
+          if off >= lo && off < hi {
+            cands.push(off)
           }
         }
-        let cands : Array[UInt64] = []
-        seen.each(fn(k, _) { cands.push(k) })
-        cands
-        .mut_view()
-        .sort_by(fn(a, b) {
-          let d = a.compare(b)
-          if d < 0 {
-            -1
-          } else if d > 0 {
-            1
-          } else {
-            0
-          }
-        })
         // Substring refinement over the candidates (same semantics as the
-        // linear path): prefix postings can over-select, so every record is
+        // linear path): intersection only proves all tokens occur, not that
+        // they are adjacent or correctly ordered, so every record is
         // confirmed against the original needle. With zero candidates the
         // index has nothing to offer (no such token at all) — fall back to a
         // linear scan, because the substring may still exist.
         if cands.length() == 0 {
-          log.for_each_while(lo, hi, rec => {
+          // Index has nothing for this segment (or an old sidecar): scan only
+          // this segment's slice, not the whole [lo, hi) range. The old
+          // global fallback re-printed every segment's hits and the sentinel
+          // summary, duplicating both when another segment did use its index.
+          let seg_lo = if seg.base_offset > lo { seg.base_offset } else { lo }
+          let seg_hi = if seg.next_offset < hi { seg.next_offset } else { hi }
+          log.for_each_while(seg_lo, seg_hi, rec => {
             if !scope_allows_key(scope, rec.key) {
               return true
             }
@@ -9583,11 +9582,6 @@ fn cmd_search(
             }
             true
           })
-          if json {
-            eprintln(matches_summary(hits, truncated, max_hits) + " (inverted)")
-          } else {
-            println(matches_summary(hits, truncated, max_hits) + " (inverted)")
-          }
         } else {
           let mut seen_cands = 0
           for off in cands {
@@ -10643,7 +10637,7 @@ fn cmd_query(
         }
         qg.check(seg.size)
         // Fields half only: `--indexed` probes field columns, not terms.
-        ensure_seg_inv(dir, seg, 1)
+        ensure_seg_inv(dir, seg, 1, active=seg.next_offset == log.next_offset())
         // All AND conditions are pushed down: each produces a per-segment
         // posting union; an empty union means the segment cannot match, and
         // the shortest union becomes the candidate set (the remaining

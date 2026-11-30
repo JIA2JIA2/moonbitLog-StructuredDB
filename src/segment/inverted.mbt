@@ -375,6 +375,43 @@ pub fn[W, R] Segment::inv_term_prefix_postings(
 }
 
 ///|
+/// Intersection of the prefix posting lists for every query token (4.1): a
+/// record that contains the requested word/phrase/substring must contain all
+/// of its tokens, so counting token hits and keeping records with the full
+/// count yields a superset for the caller's substring refinement. Intersection
+/// matters for CJK: `数据库` tokenizes to 数/据/库 and a union would select
+/// every record sharing even one common character; a phrase like `user login`
+/// gets the same narrowing. Each list is already ascending and deduplicated,
+/// so the result is sorted. Returns empty when any token has no posting (the
+/// caller then falls back to a linear scan).
+pub fn[W, R] Segment::inv_tokens_intersection_postings(
+  self : Segment[W, R],
+  terms : Array[Bytes],
+) -> Array[Int32] {
+  if terms.length() == 0 {
+    return []
+  }
+  let counts : @hashmap.HashMap[Int32, Int32] = @hashmap.HashMap::HashMap([])
+  for term in terms {
+    for idx in self.inv_term_prefix_postings(term) {
+      counts.set(
+        idx,
+        match counts.get(idx) {
+          Some(c) => c + 1
+          None => 1
+        },
+      )
+    }
+  }
+  let out : Array[Int32] = []
+  counts.each(fn(idx, c) { if c == terms.length() { out.push(idx) } })
+  out
+  .mut_view()
+  .sort_by(fn(a, b) { if a < b { -1 } else if a > b { 1 } else { 0 } })
+  out
+}
+
+///|
 /// Write a LEB128 varint (3.3 columnar compression): postings are stored as
 /// deltas of the strictly increasing record indices, so most deltas fit in
 /// one byte instead of a fixed 4-byte word.

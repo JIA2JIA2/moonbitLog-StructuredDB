@@ -46,7 +46,7 @@
 ### 检索（4.x）
 
 - **`scan` 族**：offset 区间、key 前缀、key 半开区间、时间区间。
-- **`search`**：key/value 子串、`--wildcard`（`*`/`?`）、`--ignore-case`、`--inverted` 词级倒排；短语与 CJK 查询自适应走精确线性路径以避免假阳性。
+- **`search`**：key/value 子串、`--wildcard`（`*`/`?`）、`--ignore-case`、`--inverted` 词级倒排；CJK unigram 与带空格短语现在也走倒排——先对各 token 的前缀 posting 求交集，再用原始子串精炼，既命中中文/英文关键词又不会把“数 据”误判成“数据”。活跃段每次在内存重建索引且不落盘，roll 段侧车按数据文件 mtime 失效重建，追加后的新记录不会被旧 sidecar 漏掉；回退扫描只扫当前段，不再重复输出摘要。
 - **`query`**：`--level`/`--service`/`--host`/`--trace-id`/`--contains`/`--where` AND 组合 + 时间窗 + `--limit`/`--json`；`--level-min`/`--level-max` 范围过滤；时间界经段级 `min_ts`/`max_ts` 下推，`--indexed` 将全部等值/范围条件下推并取最短 posting，`--explain` 可审计下推。
 - **强制时间窗**：`query`/`search`/`scan` 族/`export-jsonl` 无 `--since` 时降级为最近 24h（`MOONLOG_QUERY_WINDOW_MS` 可调），`--require-time` 时拒绝，`--since 0` 显式全表。
 - **`context`**：按 `--trace-id`/`--thread-id`（均支持 `auto`）/`--service` 关联同请求上下文，支持 `--sort-by-time`。
