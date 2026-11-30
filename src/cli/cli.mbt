@@ -349,12 +349,18 @@
 ///                                    restore -> verify -> reconcile records/
 ///                                    config/index/audit/batches -> report,
 ///                                    then clean up
-///   selfmon <dir> [--json]           independent health sweep (6.4): disk
+///   selfmon <dir> [--json] [--exit-code]
+///                                    independent health sweep (6.4): disk
 ///                                    watermark, writer backlog (crash
-///                                    residue), collection latency (unknown
-///                                    while the writer lock is busy), query
-///                                    failure rate; thresholds in
-///                                    SELFMON/thresholds
+///                                    residue: a stale snapshot with
+///                                    pending>0 warns), collection latency
+///                                    (unknown while the writer lock is
+///                                    busy), query failure rate; an unknown
+///                                    dimension makes STATUS=warn instead
+///                                    of a false ok; <=0 count/duration
+///                                    thresholds fall back to defaults;
+///                                    thresholds in SELFMON/thresholds;
+///                                    --exit-code maps ok|warn|crit to 0|1|2
 ///   cursor <dir> <start|-> <limit>   poll a consumer cursor batch
 ///   cursor-lag <dir>                 report each cursor's consumption lag
 ///   version                          print the moonlog version
@@ -20847,6 +20853,26 @@ fn selfmon_threshold_pct(
 }
 
 ///|
+/// Effective threshold for a COUNT/DURATION gauge. Zero or negative values
+/// cannot be useful — `pending >= 0` fires forever, `event_lag >= 0` trips on
+/// a fresh store, a zero window silently disables the failure-rate feed — and
+/// the `MOONLOG_SELFMON_<NAME>` override bypassed the file loader's
+/// non-negative filter. Such values fall back to the default instead of
+/// arming a permanently-red or permanently-blind gauge.
+fn selfmon_threshold_pos(
+  cfg : @hashmap.HashMap[String, Int64],
+  name : String,
+  default : Int64,
+) -> Int64 {
+  let v = selfmon_threshold_cfg(cfg, name, default)
+  if v <= (0 : Int64) {
+    default
+  } else {
+    v
+  }
+}
+
+///|
 fn selfmon_json_fields(line : Bytes) -> Array[(Bytes, Bytes)]? {
   Some(@core.json_object_fields(line)) catch {
     _ => None
@@ -21317,13 +21343,13 @@ fn cmd_selfmon(dir : String, json : Bool, exit_code : Bool) -> Unit {
   if disk_crit < disk_warn {
     disk_crit = disk_warn
   }
-  let backlog_warn = selfmon_threshold_cfg(cfg, "BACKLOG_WARN", 1000)
-  let lag_warn = selfmon_threshold_cfg(cfg, "LAG_WARN_MS", 5000)
-  let stale_warn = selfmon_threshold_cfg(cfg, "STALE_MS", 300000)
-  let fails_warn = selfmon_threshold_cfg(cfg, "FAILS_WARN", 10)
-  let window = selfmon_threshold_cfg(cfg, "WINDOW_MS", 300000)
-  let active_window = selfmon_threshold_cfg(cfg, "ACTIVE_WINDOW_MS", 60000)
-  let event_lag_warn = selfmon_threshold_cfg(cfg, "EVENT_LAG_MS", 300000)
+  let backlog_warn = selfmon_threshold_pos(cfg, "BACKLOG_WARN", 1000)
+  let lag_warn = selfmon_threshold_pos(cfg, "LAG_WARN_MS", 5000)
+  let stale_warn = selfmon_threshold_pos(cfg, "STALE_MS", 300000)
+  let fails_warn = selfmon_threshold_pos(cfg, "FAILS_WARN", 10)
+  let window = selfmon_threshold_pos(cfg, "WINDOW_MS", 300000)
+  let active_window = selfmon_threshold_pos(cfg, "ACTIVE_WINDOW_MS", 60000)
+  let event_lag_warn = selfmon_threshold_pos(cfg, "EVENT_LAG_MS", 300000)
   let fail_rate_warn = selfmon_threshold_pct(cfg, "FAIL_RATE_WARN_PCT", 50)
   let since = now - window
 
@@ -21357,13 +21383,23 @@ fn cmd_selfmon(dir : String, json : Bool, exit_code : Bool) -> Unit {
   // means a crash left accepted-but-unwritten data behind — alert even after
   // the writer is no longer active.
   let mut backlog_status = "ok"
-  if snapshot_present && (pending >= backlog_warn || head_lag >= lag_warn) {
+  if snapshot_present &&
+    (
+      pending >= backlog_warn ||
+      head_lag >= lag_warn ||
+      (writer_stale && pending > 0)
+    ) {
+    // The comment above promised this case; the condition only looked at the
+    // full backlog threshold, so a crashed writer that left 5 acked-but-
+    // unwritten rows read [ok] (5 < 1000) even though the snapshot was stale
+    // — exactly the residue a crash hides.
     backlog_status = "warn"
-  } else if corrupt_snaps > 0 && !snapshot_present {
-    // Snapshot files exist but none of them parses. A corrupt snapshot is
-    // exactly what a crash mid-write leaves behind — the state most likely
-    // to hide crash residue — so this reads as "no data" (unknown), never
-    // as a clean "no writer" ok.
+  } else if corrupt_snaps > 0 {
+    // Snapshot files exist but at least one does not parse. A crash
+    // mid-write leaves exactly that behind, and an older intact snapshot
+    // next to it must not be treated as the current writer state: the
+    // freshest evidence is unreadable, so the dimension is "unknown" (the
+    // top-level verdict turns that into warn), never a clean ok.
     backlog_status = "unknown"
   }
 
@@ -21448,6 +21484,19 @@ fn cmd_selfmon(dir : String, json : Bool, exit_code : Bool) -> Unit {
     ingest_status == "warn" ||
     failures_status == "warn" ||
     segments_status == "warn" {
+    status = "warn"
+  }
+  // Unknown is not healthy: a filesystem stat that failed, a lock-busy
+  // collection probe or a corrupt writer snapshot means the sweep could not
+  // see that dimension, and "STATUS=ok / exit 0" would hide the very blind
+  // spot this monitor exists for. A warn verdict keeps a human in the loop
+  // without claiming a disk/crit condition.
+  if status != "crit" &&
+    (
+      disk_status == "unknown" ||
+      backlog_status == "unknown" ||
+      ingest_status == "unknown"
+    ) {
     status = "warn"
   }
 
