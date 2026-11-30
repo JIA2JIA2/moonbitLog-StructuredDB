@@ -80,7 +80,7 @@ pub fn rle_decompress(data : Bytes, raw_len : Int64) -> Bytes raise MetaError {
       i = i + 1
     }
   }
-  Bytes::from_fixedarray(out, len=produced)
+  Bytes::from_array(out[:produced])
 }
 
 ///|
@@ -191,8 +191,8 @@ pub fn lz_compress(data : Bytes) -> Bytes {
     }
     let flagbuf = @buffer.Buffer::Buffer()
     flagbuf.write_byte(flag.to_byte())
-    out.write_bytes(flagbuf.to_bytes())
-    out.write_bytes(tokens.to_bytes())
+    out.write_bytesview(flagbuf.to_bytes())
+    out.write_bytesview(tokens.to_bytes())
   }
   out.to_bytes()
 }
@@ -248,7 +248,7 @@ pub fn lz_decompress(data : Bytes, raw_len : Int64) -> Bytes raise MetaError {
       bit = bit + 1
     }
   }
-  Bytes::from_fixedarray(out, len=produced)
+  Bytes::from_array(out[:produced])
 }
 
 ///|
@@ -387,7 +387,7 @@ pub fn columnar_compress(data : Bytes) -> Bytes? {
     }
     col_write_uvarint(key_indices, key_idx.to_uint64())
     col_write_uvarint(value_lens, rec.value.length().to_uint64())
-    values.write_bytes(rec.value)
+    values.write_bytesview(rec.value)
     pos = next
     count = count + 1
   }
@@ -401,9 +401,9 @@ pub fn columnar_compress(data : Bytes) -> Bytes? {
   col_write_uvarint(key_dict, keys.length().to_uint64())
   for k in keys {
     col_write_uvarint(key_dict, k.length().to_uint64())
-    key_dict.write_bytes(k)
+    key_dict.write_bytesview(k)
   }
-  key_dict.write_bytes(key_indices.to_bytes())
+  key_dict.write_bytesview(key_indices.to_bytes())
   let sections : Array[Bytes] = [
     flags.to_bytes(),
     offsets.to_bytes(),
@@ -435,7 +435,7 @@ pub fn columnar_compress(data : Bytes) -> Bytes? {
     i = i + 1
   }
   for p in payloads {
-    out.write_bytes(p)
+    out.write_bytesview(p)
   }
   Some(out.to_bytes())
 }
@@ -610,5 +610,5 @@ pub fn columnar_decompress(
   if fp != count || op != limit || vpos != values.length() {
     raise MetaError::Truncated(op)
   }
-  Bytes::from_fixedarray(out, len=limit)
+  Bytes::from_array(out[:limit])
 }

@@ -125,7 +125,7 @@ pub fn slice(data : Bytes, start : Int32, end : Int32) -> Bytes {
   }
   let out : FixedArray[Byte] = FixedArray::make(len, b'\x00')
   out.blit_from_bytes(0, data, start, len)
-  Bytes::from_fixedarray(out, len~)
+  Bytes::from_array(out[:len])
 }
 
 ///|

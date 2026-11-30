@@ -1243,7 +1243,7 @@ fn json_object_span(line : Bytes) -> (Int32, Int32)? {
 /// field.
 pub fn json_object_fields(
   line : Bytes,
-) -> Array[(Bytes, Bytes)] raise @json.ParseError {
+) -> Array[(Bytes, Bytes)] raise @io.IoError {
   let out : Array[(Bytes, Bytes)] = []
   let direct : Json? = Some(
     @json.parse(@utf8.decode_lossy(line), preserve_number_repr=true),
@@ -1265,7 +1265,7 @@ pub fn json_object_fields(
             @utf8.decode_lossy(slice(line, start, end)),
             preserve_number_repr=true,
           ) catch {
-            _ => raise @json.ParseError::InvalidEof
+            _ => raise @io.IoError::Corrupt(0)
           }
           match parsed {
             Object(_) => flatten_json_value("", parsed, out)
@@ -1273,7 +1273,7 @@ pub fn json_object_fields(
           }
           out
         }
-        None => raise @json.ParseError::InvalidEof
+        None => raise @io.IoError::Corrupt(0)
       }
   }
 }

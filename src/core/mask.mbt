@@ -280,13 +280,13 @@ fn cn_mobile_at(value : Bytes, i : Int32) -> (Int32, Bytes)? {
       value.at(pos + 2).to_int() != 54 {
       return None
     }
-    prefix.write_bytes(b"+86")
+    prefix.write_bytesview(b"+86")
     pos = pos + 3
   } else if pos + 3 <= len &&
     value.at(pos).to_int() == 56 &&
     value.at(pos + 1).to_int() == 54 &&
     value.at(pos + 2).to_int() == 49 {
-    prefix.write_bytes(b"86")
+    prefix.write_bytesview(b"86")
     pos = pos + 2
   }
   let mut had_sep = false
@@ -334,13 +334,13 @@ fn cn_mobile_at(value : Bytes, i : Int32) -> (Int32, Bytes)? {
   }
   let d = digits.to_bytes()
   let out = @buffer.Buffer::Buffer()
-  out.write_bytes(prefix.to_bytes())
+  out.write_bytesview(prefix.to_bytes())
   if had_sep {
     out.write_byte((32 : Byte))
   }
-  out.write_bytes(slice(d, 0, 3))
-  out.write_bytes(b"****")
-  out.write_bytes(slice(d, 7, 11))
+  out.write_bytesview(slice(d, 0, 3))
+  out.write_bytesview(b"****")
+  out.write_bytesview(slice(d, 7, 11))
   Some((pos - i, out.to_bytes()))
 }
 
@@ -393,8 +393,8 @@ pub fn mask_sensitive(value : Bytes, extra : Array[Bytes]) -> Bytes {
             }
           }
           if j > vstart {
-            out.write_bytes(slice(value, i, vstart))
-            out.write_bytes(redacted_marker)
+            out.write_bytesview(slice(value, i, vstart))
+            out.write_bytesview(redacted_marker)
             i = j
             matched = true
           }
@@ -414,15 +414,15 @@ pub fn mask_sensitive(value : Bytes, extra : Array[Bytes]) -> Bytes {
       while j < len && is_token_c(value.at(j).to_int()) {
         j = j + 1
       }
-      out.write_bytes(slice(value, i, i + 7))
-      out.write_bytes(redacted_marker)
+      out.write_bytesview(slice(value, i, i + 7))
+      out.write_bytesview(redacted_marker)
       i = j
       continue
     }
     // 3. Known provider secret prefixes → [REDACTED]
     let plen = provider_secret_len(value, i)
     if plen > 0 {
-      out.write_bytes(redacted_marker)
+      out.write_bytesview(redacted_marker)
       i = i + plen
       continue
     }
@@ -437,7 +437,7 @@ pub fn mask_sensitive(value : Bytes, extra : Array[Bytes]) -> Bytes {
         j = j + 1
       }
       if dots >= 2 {
-        out.write_bytes(redacted_marker)
+        out.write_bytesview(redacted_marker)
         i = j
         continue
       }
@@ -447,7 +447,7 @@ pub fn mask_sensitive(value : Bytes, extra : Array[Bytes]) -> Bytes {
     if c0 == 43 || c0 == 49 || c0 == 56 {
       match cn_mobile_at(value, i) {
         Some((consumed, masked)) => {
-          out.write_bytes(masked)
+          out.write_bytesview(masked)
           i = i + consumed
           continue
         }
@@ -484,47 +484,47 @@ pub fn mask_sensitive(value : Bytes, extra : Array[Bytes]) -> Bytes {
         // card; non-card runs (order ids, dates) fail it and stay plain.
         let card16 = all_digit && l == 16 && luhn_ok(value, i, j)
         if mobile {
-          out.write_bytes(slice(value, i, i + 3))
-          out.write_bytes(b"****")
-          out.write_bytes(slice(value, i + 7, j))
+          out.write_bytesview(slice(value, i, i + 3))
+          out.write_bytesview(b"****")
+          out.write_bytesview(slice(value, i + 7, j))
           i = j
           continue
         }
         if id15 {
-          out.write_bytes(slice(value, i, i + 3))
-          out.write_bytes(b"********")
-          out.write_bytes(slice(value, i + 11, j))
+          out.write_bytesview(slice(value, i, i + 3))
+          out.write_bytesview(b"********")
+          out.write_bytesview(slice(value, i + 11, j))
           i = j
           continue
         }
         if id18 {
-          out.write_bytes(slice(value, i, i + 3))
-          out.write_bytes(b"***********")
-          out.write_bytes(slice(value, i + 14, i + 17))
-          out.write_bytes(slice(value, j, j + 1))
+          out.write_bytesview(slice(value, i, i + 3))
+          out.write_bytesview(b"***********")
+          out.write_bytesview(slice(value, i + 14, i + 17))
+          out.write_bytesview(slice(value, j, j + 1))
           i = j + 1
           continue
         }
         if id18n {
-          out.write_bytes(slice(value, i, i + 3))
-          out.write_bytes(b"***********")
-          out.write_bytes(slice(value, i + 14, j))
+          out.write_bytesview(slice(value, i, i + 3))
+          out.write_bytesview(b"***********")
+          out.write_bytesview(slice(value, i + 14, j))
           i = j
           continue
         }
         if card16 {
-          out.write_bytes(slice(value, i, i + 3))
-          out.write_bytes(b"*********")
-          out.write_bytes(slice(value, i + 12, j))
+          out.write_bytesview(slice(value, i, i + 3))
+          out.write_bytesview(b"*********")
+          out.write_bytesview(slice(value, i + 12, j))
           i = j
           continue
         }
         if l >= 20 {
-          out.write_bytes(redacted_marker)
+          out.write_bytesview(redacted_marker)
           i = j
           continue
         }
-        out.write_bytes(slice(value, i, j))
+        out.write_bytesview(slice(value, i, j))
         i = j
         continue
       }

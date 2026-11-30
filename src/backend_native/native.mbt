@@ -282,7 +282,7 @@ pub fn NativeFileLog::open_compressed(
   path : String,
   raw_size : Int64,
   algo : Int32,
-) -> NativeFileLog raise @io.IoError {
+) -> NativeFileLog {
   let bytes = @utf8.encode(path)
   // Lazy decompression (3.3 fifth round): hold the compressed bytes and
   // defer inflating to the first read_at — a CLI query is a fresh process
@@ -689,7 +689,7 @@ fn load_compressed_segment(
   dir : String,
   name : String,
   path : String,
-) -> @segment.Segment[NativeFileLog, NativeFileLog]? raise @io.IoError {
+) -> @segment.Segment[NativeFileLog, NativeFileLog]? {
   match parse_base_from_log_name(name) {
     None => None
     Some(base) => {

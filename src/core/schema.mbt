@@ -439,44 +439,44 @@ pub fn schema_value(f : SchemaFields) -> Bytes {
   match f.level {
     Some(l) => {
       if !first {
-        v.write_bytes(b" ")
+        v.write_bytesview(b" ")
       }
       first = false
-      v.write_bytes(b"level=")
-      v.write_bytes(kv_quote_value(l))
+      v.write_bytesview(b"level=")
+      v.write_bytesview(kv_quote_value(l))
     }
     None => ()
   }
   match f.host {
     Some(h) => {
       if !first {
-        v.write_bytes(b" ")
+        v.write_bytesview(b" ")
       }
       first = false
-      v.write_bytes(b"host=")
-      v.write_bytes(kv_quote_value(h))
+      v.write_bytesview(b"host=")
+      v.write_bytesview(kv_quote_value(h))
     }
     None => ()
   }
   match f.trace_id {
     Some(t) => {
       if !first {
-        v.write_bytes(b" ")
+        v.write_bytesview(b" ")
       }
       first = false
-      v.write_bytes(b"trace_id=")
-      v.write_bytes(kv_quote_value(t))
+      v.write_bytesview(b"trace_id=")
+      v.write_bytesview(kv_quote_value(t))
     }
     None => ()
   }
   match f.message {
     Some(m) => {
       if !first {
-        v.write_bytes(b" ")
+        v.write_bytesview(b" ")
       }
       first = false
-      v.write_bytes(b"message=")
-      v.write_bytes(kv_quote_value(m))
+      v.write_bytesview(b"message=")
+      v.write_bytesview(kv_quote_value(m))
     }
     None => ()
   }

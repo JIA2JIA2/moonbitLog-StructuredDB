@@ -470,7 +470,7 @@ fn meta_bytes_v1_to_v7(
   b.write_uint_le((0 : Int32).reinterpret_as_uint())
   if version >= 2 {
     b.write_uint_le((1 : Int32).reinterpret_as_uint())
-    b.write_bytes(b"\x00")
+    b.write_bytesview(b"\x00")
   }
   if version >= 3 {
     b.write_int64_le((10 : Int64))
@@ -493,7 +493,7 @@ fn meta_bytes_v1_to_v7(
   }
   let body = b.to_bytes()
   let out = @buffer.Buffer::Buffer()
-  out.write_bytes(body)
+  out.write_bytesview(body)
   out.write_uint_le(@core.crc32(body))
   out.to_bytes()
 }

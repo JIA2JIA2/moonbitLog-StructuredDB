@@ -168,9 +168,9 @@ fn inv_add_field(
     (inv_lower_bytes(name), value)
   }
   let fb = @buffer.Buffer::Buffer()
-  fb.write_bytes(nb)
-  fb.write_bytes(b"=")
-  fb.write_bytes(vb)
+  fb.write_bytesview(nb)
+  fb.write_bytesview(b"=")
+  fb.write_bytesview(vb)
   inv_add(fields, fb.to_bytes(), idx)
   // A PRIORITY pair (syslog/journald, deliberately outside the canonical
   // slot map because its 0-7 scale collides with the OTel 1-24 rank) carries
@@ -186,8 +186,8 @@ fn inv_add_field(
     match @core.level_word_from_syslog(value) {
       Some(word) => {
         let lb = @buffer.Buffer::Buffer()
-        lb.write_bytes(b"level=")
-        lb.write_bytes(word)
+        lb.write_bytesview(b"level=")
+        lb.write_bytesview(word)
         inv_add(fields, lb.to_bytes(), idx)
       }
       None => ()
@@ -227,8 +227,8 @@ pub fn[W, R : @io.LogReader] Segment::build_inv_index(
       inv_add_field(fields, pair.0, pair.1, idx)
     }
     let kb = @buffer.Buffer::Buffer()
-    kb.write_bytes(b"__key__=")
-    kb.write_bytes(rec.key)
+    kb.write_bytesview(b"__key__=")
+    kb.write_bytesview(rec.key)
     inv_add(fields, kb.to_bytes(), idx)
   })
   self.inv_index = Some({ terms, fields, sorted_terms: [], })
@@ -277,9 +277,9 @@ pub fn[W, R] Segment::inv_field_postings(
   match self.inv_index {
     Some(ix) => {
       let fb = @buffer.Buffer::Buffer()
-      fb.write_bytes(name)
-      fb.write_bytes(b"=")
-      fb.write_bytes(value)
+      fb.write_bytesview(name)
+      fb.write_bytesview(b"=")
+      fb.write_bytesview(value)
       match ix.fields.get(fb.to_bytes()) {
         Some(arr) => arr
         None => []
@@ -567,7 +567,7 @@ fn inv_encode_table(
     inv_write_varint(body, shared)
     let suffix = @core.slice(k, shared, k.length())
     inv_write_varint(body, suffix.length())
-    body.write_bytes(suffix)
+    body.write_bytesview(suffix)
     let arr = entry.1
     inv_write_varint(body, arr.length())
     let mut last : Int32 = 0
@@ -590,7 +590,7 @@ pub fn InvIndex::encode(self : InvIndex) -> Bytes {
   inv_encode_table(body, self.fields)
   let bytes = body.to_bytes()
   let out = @buffer.Buffer::Buffer()
-  out.write_bytes(bytes)
+  out.write_bytesview(bytes)
   out.write_uint_le(@core.crc32(bytes))
   out.to_bytes()
 }

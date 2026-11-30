@@ -1169,7 +1169,7 @@ pub fn[W, R : @io.LogReader] Log::export_bytes(
 ) -> Bytes raise @io.IoError {
   let buf = @buffer.Buffer::Buffer()
   self.for_each((0 : UInt64), self.next_offset, rec => {
-    buf.write_bytes(rec.encode())
+    buf.write_bytesview(rec.encode())
   })
   buf.to_bytes()
 }

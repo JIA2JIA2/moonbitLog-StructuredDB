@@ -58,7 +58,7 @@ test "lzss round-trips assorted data" {
 test "lzss compacts repeated data" {
   let buf = @buffer.Buffer::Buffer()
   for i = 0; i < 200; i = i + 1 {
-    buf.write_bytes(b"abcdefgh")
+    buf.write_bytesview(b"abcdefgh")
   }
   let src = buf.to_bytes()
   let enc = @core.lz_compress(src)
@@ -88,7 +88,7 @@ test "lzss finds repeated log lines beyond the old 64-byte scan" {
   let line = b"level=info service=orders host=h1 trace_id=t123456 message=user login completed ok\n"
   let buf = @buffer.Buffer::Buffer()
   for i = 0; i < 200; i = i + 1 {
-    buf.write_bytes(line)
+    buf.write_bytesview(line)
   }
   let src = buf.to_bytes()
   let enc = @core.lz_compress(src)
@@ -153,7 +153,7 @@ fn columnar_fixture() -> Bytes {
     },
   ]
   for r in recs {
-    buf.write_bytes(r.encode())
+    buf.write_bytesview(r.encode())
   }
   buf.to_bytes()
 }
@@ -183,9 +183,9 @@ test "columnar beats row LZSS on repeated log rows (3.3)" {
       kind: @core.RecordKind::Put,
       key: svcs[i % 3],
       value: b"level=info service=orders host=h1 message=user login completed ok " +
-      i.to_string().to_bytes(),
+      @utf8.encode(i.to_string()),
     }
-    buf.write_bytes(rec.encode())
+    buf.write_bytesview(rec.encode())
     i = i + 1
   }
   let raw = buf.to_bytes()

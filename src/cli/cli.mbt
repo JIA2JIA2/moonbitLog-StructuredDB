@@ -1296,12 +1296,8 @@ fn[T] run_locked(
   // IO error) used to leak the flock, so every later writer in the same
   // process hit "syscall -1" until it died — which is exactly how a single
   // failed HTTP drain used to take the whole server down.
-  let result = action() catch {
-    e => {
-      lock.release()
-      raise e
-    }
-  }
+  errdefer lock.release()
+  let result = action()
   lock.release()
   result
 }
@@ -1321,12 +1317,8 @@ fn[T] run_read_snapshot(
 ) -> T raise @io.IoError {
   ignore(@backend_native.ensure_dir(dir))
   let lock = @backend_native.DirLock::acquire_timeout(dir, false, lock_timeout)
-  let log = open_log(dir) catch {
-    e => {
-      lock.release()
-      raise e
-    }
-  }
+  errdefer lock.release()
+  let log = open_log(dir)
   lock.release()
   let result = action(log)
   close_log(log)
@@ -1618,33 +1610,6 @@ fn ctx_field_from_pairs(
     }
   }
   None
-}
-
-///|
-/// Unified-schema field extraction for aggregate's grouping/quantile fields
-/// (2.2/4.2 parity): the requested name resolves through the canonical slot
-/// (severity/lvl → level, app → service, ...), so `--kv-field severity` hits
-/// the same aliases as `query --where`; otherwise the name compares
-/// case-insensitively and literally. The last matching pair wins (same
-/// as the previous byte-exact behavior).
-fn ctx_extract_field(pairs : Array[(Bytes, Bytes)], f : Bytes) -> Bytes? {
-  let q_slot = @core.canonical_field(f)
-  let mut found : Bytes? = None
-  for pair in pairs {
-    // Exact spelling first: it is the overwhelmingly common case and needs
-    // only a length check plus ASCII compare. Canonicalizing every pair name
-    // used to dominate aggregate/query field extraction even when the field
-    // was spelled exactly as requested.
-    if ctx_bytes_eq_ci(pair.0, f) {
-      found = Some(pair.1)
-    } else if q_slot >= 0 {
-      let p_slot = @core.canonical_field(pair.0)
-      if p_slot >= 0 && p_slot == q_slot {
-        found = Some(pair.1)
-      }
-    }
-  }
-  found
 }
 
 ///|
@@ -2942,7 +2907,7 @@ fn cmd_stats(dir : String, json : Bool) -> Unit raise @io.IoError {
     // file is a symlink), a compressed segment still on hot storage is warm,
     // and the active uncompressed tail is hot. Without a TIER policy the
     // breakdown degrades to hot/warm only.
-    let (cold_dir, _) = load_tier_policy(dir)
+    let _ = load_tier_policy(dir)
     let mut raw_total : Int64 = 0
     let mut disk_total : Int64 = 0
     let mut hot_bytes : Int64 = 0
@@ -3559,7 +3524,7 @@ fn cmd_ttl_audit(
   } else if json {
     let body = out.to_string()
     let trimmed = if body.length() > 0 && body.has_suffix(",") {
-      body.substring(start=0, end=body.length() - 1)
+      body[0:body.length() - 1].to_owned()
     } else {
       body
     }
@@ -4545,13 +4510,13 @@ fn archive_pack(dir : String, file : String) -> Int32 raise @io.IoError {
     let content = @backend_native.read_file(dir + "/" + name)
     let nb = @utf8.encode(name)
     body.write_uint_le(nb.length().reinterpret_as_uint())
-    body.write_bytes(nb)
+    body.write_bytesview(nb)
     body.write_uint_le(content.length().reinterpret_as_uint())
-    body.write_bytes(content)
+    body.write_bytesview(content)
   }
   let bytes = body.to_bytes()
   let out = @buffer.Buffer::Buffer()
-  out.write_bytes(bytes)
+  out.write_bytesview(bytes)
   out.write_uint_le(@core.crc32(bytes))
   @backend_native.write_file(file, out.to_bytes())
   names.length()
@@ -4697,40 +4662,40 @@ fn b64_encode(data : Bytes) -> Bytes {
     let v = (data.at(i).to_int() << 16) |
       (data.at(i + 1).to_int() << 8) |
       data.at(i + 2).to_int()
-    out.write_bytes(
+    out.write_bytesview(
       @core.slice(B64_ALPHABET, (v >> 18) & 63, ((v >> 18) & 63) + 1),
     )
-    out.write_bytes(
+    out.write_bytesview(
       @core.slice(B64_ALPHABET, (v >> 12) & 63, ((v >> 12) & 63) + 1),
     )
-    out.write_bytes(
+    out.write_bytesview(
       @core.slice(B64_ALPHABET, (v >> 6) & 63, ((v >> 6) & 63) + 1),
     )
-    out.write_bytes(@core.slice(B64_ALPHABET, v & 63, (v & 63) + 1))
+    out.write_bytesview(@core.slice(B64_ALPHABET, v & 63, (v & 63) + 1))
     i = i + 3
   }
   let rem = n - i
   if rem == 1 {
     let v = data.at(i).to_int() << 16
-    out.write_bytes(
+    out.write_bytesview(
       @core.slice(B64_ALPHABET, (v >> 18) & 63, ((v >> 18) & 63) + 1),
     )
-    out.write_bytes(
+    out.write_bytesview(
       @core.slice(B64_ALPHABET, (v >> 12) & 63, ((v >> 12) & 63) + 1),
     )
-    out.write_bytes(b"==")
+    out.write_bytesview(b"==")
   } else if rem == 2 {
     let v = (data.at(i).to_int() << 16) | (data.at(i + 1).to_int() << 8)
-    out.write_bytes(
+    out.write_bytesview(
       @core.slice(B64_ALPHABET, (v >> 18) & 63, ((v >> 18) & 63) + 1),
     )
-    out.write_bytes(
+    out.write_bytesview(
       @core.slice(B64_ALPHABET, (v >> 12) & 63, ((v >> 12) & 63) + 1),
     )
-    out.write_bytes(
+    out.write_bytesview(
       @core.slice(B64_ALPHABET, (v >> 6) & 63, ((v >> 6) & 63) + 1),
     )
-    out.write_bytes(b"=")
+    out.write_bytesview(b"=")
   }
   out.to_bytes()
 }
@@ -4800,49 +4765,49 @@ fn utf8_seq_len_at(data : Bytes, i : Int32) -> Int32 {
 /// Latin-1 code point, while base64 mode remains the lossless choice for
 /// arbitrary binary). In base64 mode the bytes are base64 encoded first.
 fn write_json_string(out : @buffer.Buffer, data : Bytes, b64 : Bool) -> Unit {
-  out.write_bytes(b"\"")
+  out.write_bytesview(b"\"")
   if b64 {
-    out.write_bytes(b64_encode(data))
+    out.write_bytesview(b64_encode(data))
   } else {
     let n = data.length()
     let mut i = 0
     while i < n {
       let b = data.at(i).to_int()
       if b == 34 {
-        out.write_bytes(b"\\\"")
+        out.write_bytesview(b"\\\"")
       } else if b == 92 {
-        out.write_bytes(b"\\\\")
+        out.write_bytesview(b"\\\\")
       } else if b == 8 {
-        out.write_bytes(b"\\b")
+        out.write_bytesview(b"\\b")
       } else if b == 12 {
-        out.write_bytes(b"\\f")
+        out.write_bytesview(b"\\f")
       } else if b == 10 {
-        out.write_bytes(b"\\n")
+        out.write_bytesview(b"\\n")
       } else if b == 13 {
-        out.write_bytes(b"\\r")
+        out.write_bytesview(b"\\r")
       } else if b == 9 {
-        out.write_bytes(b"\\t")
+        out.write_bytesview(b"\\t")
       } else if b < 32 {
-        out.write_bytes(b"\\u00")
-        out.write_bytes(@core.slice(HEX_DIGITS, b / 16, b / 16 + 1))
-        out.write_bytes(@core.slice(HEX_DIGITS, b % 16, b % 16 + 1))
+        out.write_bytesview(b"\\u00")
+        out.write_bytesview(@core.slice(HEX_DIGITS, b / 16, b / 16 + 1))
+        out.write_bytesview(@core.slice(HEX_DIGITS, b % 16, b % 16 + 1))
       } else if b < 128 {
-        out.write_bytes(@core.slice(data, i, i + 1))
+        out.write_bytesview(@core.slice(data, i, i + 1))
       } else {
         let seq = utf8_seq_len_at(data, i)
         if seq > 0 {
-          out.write_bytes(@core.slice(data, i, i + seq))
+          out.write_bytesview(@core.slice(data, i, i + seq))
           i = i + seq - 1
         } else {
-          out.write_bytes(b"\\u00")
-          out.write_bytes(@core.slice(HEX_DIGITS, b / 16, b / 16 + 1))
-          out.write_bytes(@core.slice(HEX_DIGITS, b % 16, b % 16 + 1))
+          out.write_bytesview(b"\\u00")
+          out.write_bytesview(@core.slice(HEX_DIGITS, b / 16, b / 16 + 1))
+          out.write_bytesview(@core.slice(HEX_DIGITS, b % 16, b % 16 + 1))
         }
       }
       i = i + 1
     }
   }
-  out.write_bytes(b"\"")
+  out.write_bytesview(b"\"")
 }
 
 ///|
@@ -4984,17 +4949,23 @@ fn cmd_export_jsonl(
       if !sg.tick(rec.key.length(), rec.value.length()) {
         return false
       }
-      buf.write_bytes(b"{\"offset\":")
-      buf.write_bytes(@utf8.encode(rec.offset.to_string()))
-      buf.write_bytes(b",\"timestamp\":")
-      buf.write_bytes(@utf8.encode(rec.timestamp.to_string()))
-      buf.write_bytes(b",\"kind\":")
-      buf.write_bytes(if rec.is_delete() { b"\"delete\"" } else { b"\"put\"" })
-      buf.write_bytes(b",\"key\":")
+      buf.write_bytesview(b"{\"offset\":")
+      buf.write_bytesview(@utf8.encode(rec.offset.to_string()))
+      buf.write_bytesview(b",\"timestamp\":")
+      buf.write_bytesview(@utf8.encode(rec.timestamp.to_string()))
+      buf.write_bytesview(b",\"kind\":")
+      buf.write_bytesview(
+        if rec.is_delete() {
+          b"\"delete\""
+        } else {
+          b"\"put\""
+        },
+      )
+      buf.write_bytesview(b",\"key\":")
       write_json_string(buf, rec.key, b64)
-      buf.write_bytes(b",\"value\":")
+      buf.write_bytesview(b",\"value\":")
       write_json_string(buf, rec.value, b64)
-      buf.write_bytes(b"}\n")
+      buf.write_bytesview(b"}\n")
       count = count + 1
       chunk_rows = chunk_rows + 1
       if chunk_rows >= 2048 {
@@ -5163,23 +5134,23 @@ fn cmd_purge(
         matched_records = matched_records + 1
         match into {
           Some(_) => {
-            buf.write_bytes(b"{\"offset\":")
-            buf.write_bytes(@utf8.encode(rec.offset.to_string()))
-            buf.write_bytes(b",\"timestamp\":")
-            buf.write_bytes(@utf8.encode(rec.timestamp.to_string()))
-            buf.write_bytes(b",\"kind\":")
-            buf.write_bytes(
+            buf.write_bytesview(b"{\"offset\":")
+            buf.write_bytesview(@utf8.encode(rec.offset.to_string()))
+            buf.write_bytesview(b",\"timestamp\":")
+            buf.write_bytesview(@utf8.encode(rec.timestamp.to_string()))
+            buf.write_bytesview(b",\"kind\":")
+            buf.write_bytesview(
               if rec.is_delete() {
                 b"\"delete\""
               } else {
                 b"\"put\""
               },
             )
-            buf.write_bytes(b",\"key\":")
+            buf.write_bytesview(b",\"key\":")
             write_json_string(buf, rec.key, false)
-            buf.write_bytes(b",\"value\":")
+            buf.write_bytesview(b",\"value\":")
             write_json_string(buf, rec.value, false)
-            buf.write_bytes(b"}\n")
+            buf.write_bytesview(b"}\n")
             exported = exported + 1
             export_rows = export_rows + 1
             if export_rows >= 2048 {
@@ -6194,8 +6165,12 @@ fn ha_prefix_diverged(a : String, b : String) -> Bool? {
   if common <= 0 {
     return Some(false)
   }
-  let ha = ha_prefix_digest(a, common.to_uint64()) catch { _ => return None }
-  let hb = ha_prefix_digest(b, common.to_uint64()) catch { _ => return None }
+  let ha = ha_prefix_digest(a, common.reinterpret_as_uint64()) catch {
+    _ => return None
+  }
+  let hb = ha_prefix_digest(b, common.reinterpret_as_uint64()) catch {
+    _ => return None
+  }
   Some(ha != hb)
 }
 
@@ -6412,9 +6387,7 @@ fn cmd_ha_failover(
           joined.write_string(",")
         }
         let body = joined.to_string()
-        ",\"other_replicas\":{" +
-        body.substring(start=0, end=body.length() - 1) +
-        "}"
+        ",\"other_replicas\":{" + body[0:body.length() - 1].to_owned() + "}"
       } else {
         ""
       }) +
@@ -6930,12 +6903,8 @@ fn cmd_follow(
       false,
       lock_timeout_ms(),
     )
-    let log = open_log(dir) catch {
-      e => {
-        lock.release()
-        raise e
-      }
-    }
+    errdefer lock.release()
+    let log = open_log(dir)
     from = log.next_offset()
     close_log(log)
     lock.release()
@@ -6987,12 +6956,8 @@ fn cmd_follow(
     // A corrupt MANIFEST or a vanished segment raises here; release the
     // directory lock on that path too, or one bad poll wedges every later
     // writer behind a leaked flock (same failure run_locked already guards).
-    let log = open_log(dir) catch {
-      e => {
-        lock.release()
-        raise e
-      }
-    }
+    errdefer lock.release()
+    let log = open_log(dir)
     let next = log.next_offset()
     lock.release()
     let had_new = next > from
@@ -7350,12 +7315,12 @@ fn parse_ingest_line(
         k = pair.1
       } else {
         if !first {
-          v.write_bytes(b" ")
+          v.write_bytesview(b" ")
         }
         first = false
-        v.write_bytes(pair.0)
-        v.write_bytes(b"=")
-        v.write_bytes(pair.1)
+        v.write_bytesview(pair.0)
+        v.write_bytesview(b"=")
+        v.write_bytesview(pair.1)
       }
     }
     return (k, v.to_bytes(), pairs)
@@ -7771,10 +7736,10 @@ fn schema_transform(
     value
   } else if key_explicit && f.service is Some(s) {
     let prefix = @buffer.Buffer::Buffer()
-    prefix.write_bytes(b"service=")
-    prefix.write_bytes(s)
-    prefix.write_bytes(b" ")
-    prefix.write_bytes(v)
+    prefix.write_bytesview(b"service=")
+    prefix.write_bytesview(s)
+    prefix.write_bytesview(b" ")
+    prefix.write_bytesview(v)
     prefix.to_bytes()
   } else {
     v
@@ -7975,9 +7940,9 @@ fn dedup_append_entries(
   }
   let buf = @buffer.Buffer::Buffer()
   for entry in entries {
-    buf.write_bytes(@utf8.encode(entry.0.to_string()))
+    buf.write_bytesview(@utf8.encode(entry.0.to_string()))
     buf.write_byte((9 : Int32).to_byte())
-    buf.write_bytes(entry.1)
+    buf.write_bytesview(entry.1)
     buf.write_byte((10 : Int32).to_byte())
   }
   @backend_native.append_file(dir + "/" + DEDUP_FILE, buf.to_bytes())
@@ -8473,12 +8438,12 @@ fn parse_meta_pairs(s : String) -> Bytes raise @io.IoError {
       )
     }
     if !first {
-      buf.write_bytes(b" ")
+      buf.write_bytesview(b" ")
     }
     first = false
-    buf.write_bytes(@utf8.encode(kb.to_string()))
-    buf.write_bytes(b"=")
-    buf.write_bytes(@utf8.encode(vb.to_string()))
+    buf.write_bytesview(@utf8.encode(kb.to_string()))
+    buf.write_bytesview(b"=")
+    buf.write_bytesview(@utf8.encode(vb.to_string()))
   }
   buf.to_bytes()
 }
@@ -10408,9 +10373,7 @@ fn parse_duration_ms(s : String) -> Double? {
         if head >= start {
           return None
         }
-        let v : Double? = Some(
-          @string.parse_double(s.substring(start=head, end=start)),
-        ) catch {
+        let v : Double? = Some(@string.parse_double(s[head:start].to_owned())) catch {
           _ => None
         }
         match v {
@@ -14910,7 +14873,7 @@ fn dispatch_notification(
   webhook : String?,
   notify_dry : Bool,
   json : Bool,
-) -> Int32 raise @io.IoError {
+) -> Int32 {
   if notify_dry {
     match webhook {
       Some(url) =>
@@ -16554,7 +16517,7 @@ fn crc32_hex(v0 : UInt32) -> String {
   let mut v = v0
   let mut i = 0
   while i < 8 {
-    arr.push((v % 16).to_int())
+    arr.push((v % 16).reinterpret_as_int())
     v = v / 16
     i = i + 1
   }
@@ -16899,7 +16862,7 @@ fn sanitize_role_name(role : Bytes) -> String {
     out = "_"
   }
   if out.length() > 100 {
-    out = out.substring(start=0, end=100)
+    out = out[0:100].to_owned()
   }
   // Two role names that differ only in characters replaced by '_'
   // (`a/b` vs `a_b`) used to share one QUOTA_STATE ledger and one QLOCK slot
@@ -17080,7 +17043,7 @@ fn quota_write_error(
   dir : String,
   rule : @core.QuotaRule?,
   incoming : Int64,
-) -> String? raise @io.IoError {
+) -> String? {
   let r = match rule {
     Some(r) => r
     None => return None
@@ -18210,7 +18173,7 @@ fn cmd_rbac(
     // denial); only an omitted scope/`scope=*` may be unrestricted.
     let scope_line = if args.length() > start + 3 &&
       args[start + 3].has_prefix("scope=") {
-      let sv = args[start + 3].substring(start=6, end=args[start + 3].length())
+      let sv = args[start + 3][6:args[start + 3].length()].to_owned()
       if sv.length() == 0 {
         raise @io.IoError::Invalid(
           "scope prefix must not be empty (omit scope for the whole index, or use scope=*)",
@@ -18278,7 +18241,7 @@ fn cmd_rbac(
     let buf = @buffer.Buffer::Buffer()
     for r in rules {
       if r.name != name {
-        buf.write_bytes(
+        buf.write_bytesview(
           @utf8.encode(
             "role=" +
             bytes_to_string(r.name) +
@@ -21605,8 +21568,8 @@ fn selfmon_trim_errors(dir : String, cutoff : Int64, cap : Int64) -> Unit {
             // skipping without misclassifying — losing a failure record is
             // worse than keeping a stray line.
             if ts < 0 || ts >= cutoff {
-              out.write_bytes(line)
-              out.write_bytes(b"\n")
+              out.write_bytesview(line)
+              out.write_bytesview(b"\n")
             }
           }
           start = i + 1

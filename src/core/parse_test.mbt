@@ -360,8 +360,8 @@ test "sampling_allows auto-detects level aliases, nested fields and heads" {
   }
   let no_fields : Array[(Bytes, Bytes)] = []
   // Parsed field names: aliases and case-insensitive field/value.
-  for alias in [b"level", b"lvl", b"severity", b"severity_text", b"Level"] {
-    let debug_fields : Array[(Bytes, Bytes)] = [(alias, b"DEBUG")]
+  for lvl_alias in [b"level", b"lvl", b"severity", b"severity_text", b"Level"] {
+    let debug_fields : Array[(Bytes, Bytes)] = [(lvl_alias, b"DEBUG")]
     assert_true(!@core.sampling_allows(b"{}", debug_fields, cfg))
   }
   // OTel numeric severity field: 17 is error (kept at min warn), 10 is info

@@ -162,7 +162,7 @@ pub fn decode_chunked_body(data : Bytes) -> ChunkedBody {
       data.at(data_start + size + 1).to_int() != 10 {
       return Malformed
     }
-    out.write_bytes(slice(data, data_start, data_start + size))
+    out.write_bytesview(slice(data, data_start, data_start + size))
     total = total + size
     if total > 1_048_576 {
       return Malformed

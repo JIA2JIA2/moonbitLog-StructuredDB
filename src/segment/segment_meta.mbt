@@ -92,7 +92,7 @@ pub fn SegmentMeta::encode(self : SegmentMeta) -> Bytes {
   }
   let bloom = self.bloom.to_bytes()
   body.write_uint_le(meta_i32_count(bloom.length()))
-  body.write_bytes(bloom)
+  body.write_bytesview(bloom)
   body.write_int64_le(self.min_ts)
   body.write_int64_le(self.max_ts)
   body.write_uint_le(if self.time_known { 1 } else { 0 })
@@ -104,7 +104,7 @@ pub fn SegmentMeta::encode(self : SegmentMeta) -> Bytes {
   body.write_uint_le(self.comp_algo.reinterpret_as_uint())
   let bytes = body.to_bytes()
   let out = @buffer.Buffer::Buffer()
-  out.write_bytes(bytes)
+  out.write_bytesview(bytes)
   out.write_uint_le(@core.crc32(bytes))
   out.to_bytes()
 }

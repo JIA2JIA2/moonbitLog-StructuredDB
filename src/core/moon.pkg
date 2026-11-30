@@ -1,4 +1,5 @@
 import {
+  "JIA2JIA2/lsdb/src/io",
   "moonbitlang/core/buffer",
   "moonbitlang/core/debug",
   "moonbitlang/core/encoding/utf8",

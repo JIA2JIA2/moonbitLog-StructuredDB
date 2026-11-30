@@ -28,13 +28,13 @@ pub fn[W, R] Segment::encode_keys(self : Segment[W, R]) -> Bytes {
   self.keys.each(fn(k, v) {
     let (off, del) = v
     body.write_uint_le(k.length().reinterpret_as_uint())
-    body.write_bytes(k)
+    body.write_bytesview(k)
     body.write_uint64_le(off)
     body.write_uint_le(if del { 1 } else { 0 })
   })
   let bytes = body.to_bytes()
   let out = @buffer.Buffer::Buffer()
-  out.write_bytes(bytes)
+  out.write_bytesview(bytes)
   out.write_uint_le(@core.crc32(bytes))
   out.to_bytes()
 }

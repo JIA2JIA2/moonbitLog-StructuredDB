@@ -75,34 +75,34 @@ pub fn crc32_range(data : Bytes, start : Int32, end : Int32) -> UInt32 {
       (data.at(i + 7).to_uint() << 24)
     crc = crc ^ lo
     crc = crc_table_sliced.unsafe_get(
-        7 * 256 + (crc & (0xFF : UInt32)).to_int(),
+        7 * 256 + (crc & (0xFF : UInt32)).reinterpret_as_int(),
       ) ^
       crc_table_sliced.unsafe_get(
-        6 * 256 + ((crc >> 8) & (0xFF : UInt32)).to_int(),
+        6 * 256 + ((crc >> 8) & (0xFF : UInt32)).reinterpret_as_int(),
       ) ^
       crc_table_sliced.unsafe_get(
-        5 * 256 + ((crc >> 16) & (0xFF : UInt32)).to_int(),
+        5 * 256 + ((crc >> 16) & (0xFF : UInt32)).reinterpret_as_int(),
       ) ^
       crc_table_sliced.unsafe_get(
-        4 * 256 + ((crc >> 24) & (0xFF : UInt32)).to_int(),
+        4 * 256 + ((crc >> 24) & (0xFF : UInt32)).reinterpret_as_int(),
       ) ^
       crc_table_sliced.unsafe_get(
         3 * 256 + (hi & (0xFF : UInt32)).reinterpret_as_int(),
       ) ^
       crc_table_sliced.unsafe_get(
-        2 * 256 + ((hi >> 8) & (0xFF : UInt32)).to_int(),
+        2 * 256 + ((hi >> 8) & (0xFF : UInt32)).reinterpret_as_int(),
       ) ^
       crc_table_sliced.unsafe_get(
-        1 * 256 + ((hi >> 16) & (0xFF : UInt32)).to_int(),
+        1 * 256 + ((hi >> 16) & (0xFF : UInt32)).reinterpret_as_int(),
       ) ^
       crc_table_sliced.unsafe_get(
-        0 * 256 + ((hi >> 24) & (0xFF : UInt32)).to_int(),
+        0 * 256 + ((hi >> 24) & (0xFF : UInt32)).reinterpret_as_int(),
       )
     i = i + 8
   }
   while i < end {
     crc = crc_table.unsafe_get(
-        ((crc ^ data.at(i).to_uint()) & (0xFF : UInt32)).to_int(),
+        ((crc ^ data.at(i).to_uint()) & (0xFF : UInt32)).reinterpret_as_int(),
       ) ^
       (crc >> 8)
     i = i + 1
@@ -133,34 +133,34 @@ fn crc32_fixed_range(
       (data.unsafe_get(i + 7).to_uint() << 24)
     crc = crc ^ lo
     crc = crc_table_sliced.unsafe_get(
-        7 * 256 + (crc & (0xFF : UInt32)).to_int(),
+        7 * 256 + (crc & (0xFF : UInt32)).reinterpret_as_int(),
       ) ^
       crc_table_sliced.unsafe_get(
-        6 * 256 + ((crc >> 8) & (0xFF : UInt32)).to_int(),
+        6 * 256 + ((crc >> 8) & (0xFF : UInt32)).reinterpret_as_int(),
       ) ^
       crc_table_sliced.unsafe_get(
-        5 * 256 + ((crc >> 16) & (0xFF : UInt32)).to_int(),
+        5 * 256 + ((crc >> 16) & (0xFF : UInt32)).reinterpret_as_int(),
       ) ^
       crc_table_sliced.unsafe_get(
-        4 * 256 + ((crc >> 24) & (0xFF : UInt32)).to_int(),
+        4 * 256 + ((crc >> 24) & (0xFF : UInt32)).reinterpret_as_int(),
       ) ^
       crc_table_sliced.unsafe_get(
         3 * 256 + (hi & (0xFF : UInt32)).reinterpret_as_int(),
       ) ^
       crc_table_sliced.unsafe_get(
-        2 * 256 + ((hi >> 8) & (0xFF : UInt32)).to_int(),
+        2 * 256 + ((hi >> 8) & (0xFF : UInt32)).reinterpret_as_int(),
       ) ^
       crc_table_sliced.unsafe_get(
-        1 * 256 + ((hi >> 16) & (0xFF : UInt32)).to_int(),
+        1 * 256 + ((hi >> 16) & (0xFF : UInt32)).reinterpret_as_int(),
       ) ^
       crc_table_sliced.unsafe_get(
-        0 * 256 + ((hi >> 24) & (0xFF : UInt32)).to_int(),
+        0 * 256 + ((hi >> 24) & (0xFF : UInt32)).reinterpret_as_int(),
       )
     i = i + 8
   }
   while i < end {
     crc = crc_table.unsafe_get(
-        ((crc ^ data.unsafe_get(i).to_uint()) & (0xFF : UInt32)).to_int(),
+        ((crc ^ data.unsafe_get(i).to_uint()) & (0xFF : UInt32)).reinterpret_as_int(),
       ) ^
       (crc >> 8)
     i = i + 1

@@ -85,7 +85,7 @@ pub fn wildcard_contains(
 ) -> Bool {
   let full = @buffer.Buffer::Buffer()
   full.write_byte(b'*')
-  full.write_bytes(pattern)
+  full.write_bytesview(pattern)
   full.write_byte(b'*')
   let fp = full.to_bytes()
   wc_match(text, 0, text.length(), fp, 0, fp.length(), ignore_case)

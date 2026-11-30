@@ -19,7 +19,7 @@ pub fn normalize_log_template(line : Bytes) -> Bytes {
         normalize_template_token(slice(line, tok_start, i), out)
         tok_start = -1
       }
-      out.write_bytes(b"<str>")
+      out.write_bytesview(b"<str>")
       i = i + 1
       while i < n && line.at(i).to_int() != b {
         i = i + 1
@@ -33,7 +33,7 @@ pub fn normalize_log_template(line : Bytes) -> Bytes {
         normalize_template_token(slice(line, tok_start, i), out)
         tok_start = -1
       }
-      out.write_bytes(slice(line, i, i + 1))
+      out.write_bytesview(slice(line, i, i + 1))
       i = i + 1
     } else {
       if tok_start < 0 {
@@ -62,8 +62,8 @@ fn normalize_template_token(t : Bytes, out : @buffer.Buffer) -> Unit {
     j = j + 1
   }
   if eq > 0 && eq + 1 < n && !reserved_enum_value(slice(t, eq + 1, n)) {
-    out.write_bytes(slice(t, 0, eq))
-    out.write_bytes(b"=<v>")
+    out.write_bytesview(slice(t, 0, eq))
+    out.write_bytesview(b"=<v>")
     return
   }
   // 5.2 per-event identifiers: a bare UUID or a long hex token (object
@@ -71,7 +71,7 @@ fn normalize_template_token(t : Bytes, out : @buffer.Buffer) -> Unit {
   // otherwise identical errors and used to split one stack into a cluster
   // per request. Both collapse before the digit run can shred them.
   if uuid_like(t) {
-    out.write_bytes(b"<uuid>")
+    out.write_bytesview(b"<uuid>")
     return
   }
   let hash_prefix = if n > 0 &&
@@ -84,7 +84,7 @@ fn normalize_template_token(t : Bytes, out : @buffer.Buffer) -> Unit {
     if hash_prefix > 0 {
       out.write_byte(t.at(0))
     }
-    out.write_bytes(b"<hex>")
+    out.write_bytesview(b"<hex>")
     return
   }
   let mut i = 0
@@ -96,7 +96,7 @@ fn normalize_template_token(t : Bytes, out : @buffer.Buffer) -> Unit {
       i + 2 < n &&
       is_hex_digit(t.at(i + 2).to_int()) {
       // 0x1234 style hex run.
-      out.write_bytes(b"<hex>")
+      out.write_bytesview(b"<hex>")
       i = i + 2
       while i < n && is_hex_digit(t.at(i).to_int()) {
         i = i + 1
@@ -104,14 +104,14 @@ fn normalize_template_token(t : Bytes, out : @buffer.Buffer) -> Unit {
     } else if (b == 64 || b == 36) && i + 9 <= n && long_hex_body(t, i + 1) {
       // Object hash inside a qualified name: `java.lang.Object@1a2b3c4d`.
       out.write_byte(t.at(i))
-      out.write_bytes(b"<hex>")
+      out.write_bytesview(b"<hex>")
       i = i + 1
       while i < n && is_hex_digit(t.at(i).to_int()) {
         i = i + 1
       }
     } else if b >= 48 && b <= 57 {
       // Digit run.
-      out.write_bytes(b"<num>")
+      out.write_bytesview(b"<num>")
       while i < n && t.at(i).to_int() >= 48 && t.at(i).to_int() <= 57 {
         i = i + 1
       }
@@ -136,7 +136,7 @@ fn normalize_template_token(t : Bytes, out : @buffer.Buffer) -> Unit {
         }
         i = i + 1
       }
-      out.write_bytes(slice(t, start, i))
+      out.write_bytesview(slice(t, start, i))
     }
   }
 }

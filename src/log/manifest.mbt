@@ -67,7 +67,7 @@ pub fn Manifest::encode(self : Manifest) -> Bytes {
   }
   let bytes = body.to_bytes()
   let out = @buffer.Buffer::Buffer()
-  out.write_bytes(bytes)
+  out.write_bytesview(bytes)
   out.write_uint_le(@core.crc32(bytes))
   out.to_bytes()
 }
