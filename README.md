@@ -59,7 +59,7 @@
 - **`trend`/`dashboard`**：UTC 分桶直方图（`--bucket`/`--unit` 同义）；桶键用整数 epoch 起点计数、输出时才格式化标签，10 万条记录的分桶约 0.1s。值班面板含错误率、延迟分位数、维度切换（service/level/host/key）、峰值标注与可直接复制的 `--since/--until` 下钻。
 - **`cluster`**：数字/十六进制/引号串/`key=value` 归一为模板后聚类，裸 UUID 与 `Object@hash` 也归一，同一错误不会因每次请求的 trace/request id 分成多簇；`--stacks` 识别 Java/.NET/Node/Python/Go/Rust/PHP/Ruby 堆栈帧，Python 的异常尾行（`ValueError: ...`）与 Go 的无地址帧（`main.main()`）归入同一堆栈而不是新开簇；JSON message/level 感知，`--min-count` 过滤长尾。
 - **`anomalies`**：零规则自动检测 VOLUME_SPIKE / NEW_PATTERN / SEASONAL_DEVIATION / PATTERN_SPIKE（时长归一）。
-- **`alert`/`baseline`/`watch`**：阈值告警、z-score 基线、滑动窗口持续监控（firing/resolved 去抖、`--metric-stat avg|max|p95`、`--buffer-max`）。
+- **`alert`/`baseline`/`watch`**：阈值告警、z-score 基线、滑动窗口持续监控（firing/resolved 去抖、`--metric-stat avg|max|p95`、`--buffer-max`）。空窗口的 p95 返回 0 而不是让进程崩溃；时间戳超前 1 分钟以上的记录会被丢弃并计入 `future_dropped`，坏时钟不会让窗口永久复燃告警；`alert` 的负阈值会直接报错而不是给每个匹配窗口发一遍。
 - **通知分发**：stdout / `--notify-file` / `--webhook` / `--dingtalk` / `--wecom` / `--email`+`--smtp-url`；`--snooze-until` 抑制、`--escalate-sec` 升级、`--re-alert-sec` 持续重提醒；curl `-f` 真实判定 HTTP 失败，`--notify-dry-run` 零真实投递。
 
 ### 运维与治理（6.x）

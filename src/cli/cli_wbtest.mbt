@@ -1628,3 +1628,12 @@ test "PHP/Ruby frames and stack continuation headers are recognized (5.2)" {
   assert_false(cluster_log_header(b"ValueError: bad payload"))
   assert_false(cluster_log_header(b"main.main()"))
 }
+
+///|
+test "percentile of an empty window is zero, not a panic (5.3)" {
+  let empty : Array[Double] = []
+  assert_eq(pct_of(empty, 0.95), 0.0)
+  assert_eq(pct_of(empty, 0.5), 0.0)
+  // Nearest-rank on a non-empty window still answers normally.
+  assert_eq(pct_of([1.0, 2.0, 3.0], 0.95), 3.0)
+}

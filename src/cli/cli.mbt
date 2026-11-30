@@ -11672,6 +11672,13 @@ fn top_counts(
 /// into range (zero dependency — no ceil/math import).
 fn pct_of(sorted : Array[Double], q : Double) -> Double {
   let n = sorted.length()
+  // An empty sample set has no percentile. Callers that can see an empty
+  // window (watch --metric-stat p95 on a quiet store) used to index [0] and
+  // abort the whole process with a PanicError; 0.0 keeps the evaluation
+  // alive and the samples > 0 guard then suppresses the alert.
+  if n == 0 {
+    return 0.0
+  }
   let prod = q * n.to_double()
   let mut idx = prod.to_int()
   if prod > idx.to_double() {
@@ -14708,6 +14715,14 @@ fn cmd_alert(
   let threshold_n = @string.parse_int(threshold) catch {
     _ => raise @io.IoError::Invalid("invalid threshold: " + threshold)
   }
+  if threshold_n < 0 {
+    // A negative threshold is satisfied by every bucket (c > -1), so a typo
+    // turns the one-shot alert into a burst for every matching window. 0
+    // keeps its "any match" meaning for this per-bucket command.
+    raise @io.IoError::Invalid(
+      "threshold must be >= 0: " + threshold_n.to_string(),
+    )
+  }
   let needle = @utf8.encode(match_text)
   run_locked(dir, false, () => {
     let log = open_log(dir)
@@ -15044,6 +15059,12 @@ fn cmd_watch(
   let mut notify_failures : Int32 = 0
   let mut suppressed_events : Int32 = 0
   let mut buffer_dropped : Int32 = 0
+  // Records stamped further than a minute into the future (a producer with a
+  // broken clock) would never age out of the trailing window and would fire
+  // on every evaluation — one bad timestamp turning into a permanent alarm.
+  // They are dropped once and counted; a minute of skew stays within normal
+  // clock tolerance.
+  let mut future_dropped : Int32 = 0
   let mut realerts : Int32 = 0
   let mut last_realert : Int64 = 0
   let mut go = true
@@ -15067,13 +15088,18 @@ fn cmd_watch(
       }
       close_log(log)
     })
-    // Slide the window: drop records older than the trailing bound.
+    // Slide the window: drop records older than the trailing bound and
+    // records stamped far into the future (they would otherwise never leave
+    // the window and would re-fire on every evaluation).
     let now = now_ms()
     let suppressed = snooze_until > now
     let keep_from = now - win_ms
+    let future_limit = now + 60_000L
     let fresh : Array[@core.Record] = []
     for rec in buf {
-      if rec.timestamp >= keep_from {
+      if rec.timestamp > future_limit {
+        future_dropped = future_dropped + 1
+      } else if rec.timestamp >= keep_from {
         fresh.push(rec)
       }
     }
@@ -15182,6 +15208,13 @@ fn cmd_watch(
                       vals.push(d)
                     }
                     samples = samples + 1
+                    // One sample per record: a JSON value carrying both
+                    // `latency` and `error.latency` (OTel exception shape)
+                    // used to contribute the same request twice, doubling
+                    // the sample count and letting the nested outlier drag
+                    // p95/max into a false alert. Name the nested field
+                    // explicitly (`--metric error.latency`) to monitor it.
+                    break
                   }
                   None => ()
                 }
@@ -15210,6 +15243,8 @@ fn cmd_watch(
           Some(v) => v
           None => 0.0
         }
+      } else if vals.length() == 0 {
+        0.0
       } else {
         vals.sort()
         pct_of(vals, 0.95)
@@ -15524,6 +15559,8 @@ fn cmd_watch(
       buf.length().to_string() +
       ",\"buffer_dropped\":" +
       buffer_dropped.to_string() +
+      ",\"future_dropped\":" +
+      future_dropped.to_string() +
       ",\"realerts\":" +
       realerts.to_string() +
       ",\"stat\":\"" +
@@ -15556,6 +15593,8 @@ fn cmd_watch(
       metric_stat +
       ", buffer_dropped " +
       buffer_dropped.to_string() +
+      ", future_dropped " +
+      future_dropped.to_string() +
       ")",
     )
   }
@@ -15593,8 +15632,13 @@ fn cmd_watch(
 ///                                    during maintenance (events still marked
 ///                                    suppressed=true); the summary reports
 ///                                    notified/notify_failures/suppressed/
-///                                    buffer_dropped so reachability and
-///                                    truncation are observable; fresh
+///                                    buffer_dropped/future_dropped so
+///                                    reachability and truncation are
+///                                    observable (records stamped more than
+///                                    a minute in the future are dropped, so a
+///                                    broken producer clock cannot re-fire
+///                                    forever); empty windows yield p95=0
+///                                    instead of aborting; fresh
 ///                                    records re-evaluate immediately; events
 ///                                    are flushed for real-time pipes;
 ///                                    SIGTERM/SIGINT exits with a summary
