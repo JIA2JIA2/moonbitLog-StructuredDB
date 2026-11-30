@@ -66,7 +66,7 @@
 
 - **RBAC 与多租户**：`<dir>/RBAC`（`role`/`token`/`allow`/`scope`）控制命令级与数据级访问；scope 覆盖写、单键读、范围查询与分析过滤，整库/维护操作要求 unscoped；HTTP 按 Bearer scope 逐 key 预检（越权 403）。scope 前缀带边界：裸 `proj-a` 不会匹配 `proj-ab/...` 或 `proj-a-public`（显式 `/`、`:`、`-`、`_`、`.` 结尾保留原前缀语义）；空 token、空 scope、含空白/换行的 `name`/`token`/`allow`/`scope` 以及重复角色名/token 都会被拒绝，配置失误不会变成全库权限。无 RBAC 文件时保持开放。
 - **配额**：`<dir>/QUOTA` 四维（write-bytes/storage-bytes/query-concurrent/retain-days），租户=RBAC 角色。写入量使用固定 1 小时窗口并持久化到 `QUOTA_STATE`（重启不重置，额度判断用剩余量而非累加，超大数不会溢出绕过）；存储量按 key 所属 scope 记账，压缩/过期后自动刷新；query-concurrent 是全局槽之下的租户子配额；retain-days 合入 TTL 的 prefix 规则（仅 QUOTA 也能生效）。超限在 CLI 明确报错、HTTP 返回 429 + Retry-After；角色名含文件名特殊字符时账本与槽文件用原名哈希隔离，不会与相似名串账。
-- **操作审计**：`AUDIT` JSONL 留痕（ts/actor/action/decision/target）四类命令执行前记录，越权/配额拒绝记 deny；`audit` 支持查询、`--verify`、`--rotate`；每行 `prev` CRC32 链式完整性，删行/改行可被抓出；达到阈值自动轮转。
+- **操作审计**：`AUDIT` JSONL 留痕（ts/actor/action/decision/target）覆盖查询、导出、删除、配置变更与服务启动（`http`/`serve`），越权/配额拒绝记 deny；`audit` 支持查询、`--verify`、`--rotate`；每行 `prev` CRC32 链式完整性，删行/改行可被抓出，轮转文件也按其 `.head` 尾部锚点校验；`--verify` 在坏行、断链或锚点不符时退出码为 1，可直接用于脚本巡检；达到阈值自动轮转。
 - **自监控**：`selfmon` 独立巡检磁盘水位、写入积压、采集延迟、采集停滞、查询失败率，输出 `STATUS=ok|warn|crit`、`--exit-code 0|1|2`、`--json` 全字段；阈值可用 `SELFMON/thresholds` 持久化。
 - **备份与恢复**：`backup`/`restore` 全量携带段、sidecar、MANIFEST、RBAC/TTL/QUOTA/PARTITION、`SELFMON/thresholds` 与审计文件，支持增量；`restore` 有完整性门禁；`drill` 一键演练（data/index/config/audit/idempotency 全对账）。
 - **归档导出与合规删除**：`export-jsonl` 支持结构化过滤导出（`text|base64`，`--json` 机读报告）；`purge` 先导出留存副本 → tombstone → compact → 验证 0 残留，全库空前缀需 `--all`。

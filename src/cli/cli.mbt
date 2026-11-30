@@ -308,8 +308,14 @@
 ///                                    filter by actor/action/decision and
 ///                                    event-time window, newest first;
 ///                                    --json prints raw JSONL, --all includes
-///                                    rotated files, --verify checks line
-///                                    integrity, --rotate archives AUDIT
+///                                    rotated files and their pin logs;
+///                                    --verify checks line, prev-chain and
+///                                    tail-anchor integrity (rotated tails
+///                                    included) and exits 1 on any bad row,
+///                                    broken chain or anchor mismatch, so
+///                                    scripts can gate on it; http/serve
+///                                    launches are audited too;
+///                                    --rotate archives AUDIT
 
 ///|
 ///   alert <dir> <match> --threshold N [--window minute|hour|day]
@@ -16145,6 +16151,10 @@ let audit_cmds : Array[String] = [
   // made this list — bulk benchmark writes left no trail at all. A benchmark
   // that can shift tenant quotas and record counts is a key operation.
    "bench-write",
+  // 6.3 fifth pass: exposing the HTTP push endpoint or starting the resident
+  // server is an operations/configuration change; without this entry the
+  // trail had no record of who opened the endpoint and when.
+   "http", "serve",
 ]
 
 ///|
@@ -17528,6 +17538,31 @@ fn cmd_audit(
         if broken >= 0 {
           chain_ok = false
           chain_where = p + "#" + broken.to_string()
+        } else if @backend_native.file_exists(audit_anchor_path(p)) {
+          // Rotated trails are closed but still tamper-evident: their pin
+          // log (AUDIT.N.head, carried over on rotation) pins each row-end
+          // CRC, so rewriting or truncating the archived tail must fail
+          // verify even though no later row links to it. Only checking the
+          // live file's anchor let an attacker rewrite the last archived
+          // event (who did what) and still get chain=ok / exit 0.
+          let pins = audit_anchor_pins(p)
+          if pins.length() == 0 {
+            chain_ok = false
+            chain_where = p + "#anchor"
+          } else {
+            let data = @backend_native.read_file(p)
+            let mut k = 0
+            while k < pins.length() {
+              let (size, tail) = pins[k]
+              let pinned = audit_anchor_pinned_crc(data, size)
+              if pinned != tail {
+                chain_ok = false
+                chain_where = p + "#anchor@" + (k + 1).to_string()
+                break
+              }
+              k = k + 1
+            }
+          }
         }
       }
     }
@@ -17594,6 +17629,12 @@ fn cmd_audit(
           "absent"
         }),
       )
+    }
+    // A tamper-evident verifier must be scriptable: a broken chain, a
+    // malformed row or an anchor mismatch used to print and still exit 0, so
+    // CI / on-call checks could never fail on a rewritten audit trail.
+    if invalid > 0 || !chain_ok {
+      @backend_native.exit_process(1)
     }
     return
   }
