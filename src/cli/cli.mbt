@@ -9487,13 +9487,7 @@ fn cmd_search(
   // adjacency or order. CJK unigrams and spaced phrases now go through the
   // index like ASCII words instead of falling back to a full linear scan; an
   // empty candidate set still degrades to the linear path for old sidecars.
-  let max_hits = match limit {
-    Some(s) =>
-      @string.parse_int(s) catch {
-        _ => raise @io.IoError::Invalid("invalid limit: " + s)
-      }
-    None => default_max_results()
-  }
+  let max_hits = parse_limit_cap(limit)
   // 4.6 query protection: search is a retrieval entry point too, so it takes
   // the same concurrency slot, timeout and scan budget as `query`. Without
   // this, a large `search` (linear or inverted) bypasses every guard.
@@ -9951,18 +9945,52 @@ fn max_scan_bytes() -> Int64 raise @io.IoError {
 /// Default result-set cap (4.6): `query` and `search` stop after this many
 /// matches when no `--limit` is given, so a forgotten limit cannot dump an
 /// unbounded result set. `--limit -1` (or `MOONLOG_MAX_RESULTS=0`) removes
-/// the cap. Default 1000.
-fn default_max_results() -> Int32 {
+/// the cap. Default 1000. A malformed value used to fall back to 1000 and a
+/// negative one silently removed the cap entirely — a typo quietly disarmed
+/// the result-set breaker, the same failure the timeout/budget/slot knobs
+/// already refuse. Both now fail loudly naming the env; 0 keeps its
+/// documented "disabled" meaning.
+fn default_max_results() -> Int32 raise @io.IoError {
   match @env.get_env_var("MOONLOG_MAX_RESULTS") {
     Some(v) => {
-      let n = @string.parse_int(v) catch { _ => 1000 }
-      if n <= 0 {
+      let n : Int32 = @string.parse_int(v) catch {
+        _ => raise @io.IoError::Invalid("invalid MOONLOG_MAX_RESULTS: " + v)
+      }
+      if n < 0 {
+        raise @io.IoError::Invalid(
+          "MOONLOG_MAX_RESULTS must be >= 0 (0 removes the cap): " +
+          n.to_string(),
+        )
+      }
+      if n == 0 {
         -1
       } else {
         n
       }
     }
     None => 1000
+  }
+}
+
+///|
+/// Resolve `--limit` (4.6): an explicit value, or the env default. `-1` is
+/// the documented "no cap" form; anything below it used to reach the same
+/// state as -1, so a mistyped `--limit -2` silently removed the result-set
+/// cap. It now fails like the other 4.6 breakers.
+fn parse_limit_cap(opt : String?) -> Int32 raise @io.IoError {
+  match opt {
+    Some(s) => {
+      let n : Int32 = @string.parse_int(s) catch {
+        _ => raise @io.IoError::Invalid("invalid limit: " + s)
+      }
+      if n < -1 {
+        raise @io.IoError::Invalid(
+          "limit must be >= -1 (-1 removes the cap): " + n.to_string(),
+        )
+      }
+      n
+    }
+    None => default_max_results()
   }
 }
 
@@ -9988,6 +10016,14 @@ fn matches_summary(hits : Int32, truncated : Bool, max_hits : Int32) -> String {
 /// until the process exits (CLI queries are short-lived).
 fn acquire_query_slot(dir : String) -> Unit raise @io.IoError {
   let max = max_concurrent_queries()
+  // 0 means "no query may run"; waiting the full lock timeout for a slot
+  // that can never appear only turns a configuration error into a 5s hang
+  // per query. Reject at admission.
+  if max == 0 {
+    raise @io.IoError::Invalid(
+      "too many concurrent queries (limit 0); queries are disabled by MOONLOG_MAX_CONCURRENT_QUERIES=0",
+    )
+  }
   let deadline = now_ms() + lock_timeout_ms().to_int64()
   let mut idx : Int32 = 0
   while true {
@@ -10105,7 +10141,14 @@ struct ScanGuard {
 fn ScanGuard::tick(self : ScanGuard, key_len : Int32, val_len : Int32) -> Bool {
   self.seen = self.seen + 1
   self.win_bytes = self.win_bytes + key_len.to_int64() + val_len.to_int64()
-  if self.seen % 512 == 0 {
+  // Budget at record granularity, timeout every 512 records: a single huge
+  // record can already exceed the scan budget, and waiting for the next
+  // sampling tick decoded 511 more of them past the breaker. Check the
+  // in-window bytes against the remaining budget on every record (cheap
+  // integer math), and only pay for the clock read on the sampling tick.
+  let over_budget = self.qg.budget > 0 &&
+    self.qg.scanned + self.win_bytes > self.qg.budget
+  if over_budget || self.seen % 512 == 0 {
     match self.qg.check_soft(self.win_bytes) {
       Some(m) => self.abort = Some(m)
       None => ()
@@ -10465,13 +10508,7 @@ fn cmd_query(
     }
     None => None
   }
-  let max_hits = match limit {
-    Some(s) =>
-      @string.parse_int(s) catch {
-        _ => raise @io.IoError::Invalid("invalid limit: " + s)
-      }
-    None => default_max_results()
-  }
+  let max_hits = parse_limit_cap(limit)
   // --indexed: every equality/range condition (including a level-rank range
   // expanded over the five known levels) expands to field-column postings;
   // their intersection preselects candidates before the full AND refinement.

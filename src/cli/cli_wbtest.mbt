@@ -1175,6 +1175,76 @@ test "follow once consumes filtered records and advances the cursor (4.5)" {
 }
 
 ///|
+test "limit cap parsing refuses typos that disarm the result cap (4.6)" {
+  assert_eq(parse_limit_cap(Some("5")), 5)
+  assert_eq(parse_limit_cap(Some("-1")), -1)
+  assert_eq(parse_limit_cap(Some("0")), 0)
+  let mut bad = ""
+  ignore(parse_limit_cap(Some("-2"))) catch {
+    e =>
+      match e {
+        @io.IoError::Invalid(msg) => bad = msg
+        _ => ()
+      }
+  }
+  assert_true(bad.contains("limit"))
+  assert_true(bad.contains("-1"))
+  let mut malformed = ""
+  ignore(parse_limit_cap(Some("ten"))) catch {
+    e =>
+      match e {
+        @io.IoError::Invalid(msg) => malformed = msg
+        _ => ()
+      }
+  }
+  assert_true(malformed.contains("invalid limit"))
+}
+
+///|
+test "scan guard trips the budget on the record that exceeds it (4.6)" {
+  // A single big record must stop the scan immediately, not at the next
+  // 512-record sampling tick (which would decode 511 more past the breaker).
+  let qg : QueryGuard = {
+    t0: now_ms(),
+    timeout: 0L,
+    budget: 100L,
+    scanned: 0L,
+    segs: 0,
+  }
+  let scan_g : ScanGuard = {
+    qg,
+    seen: 0,
+    win_bytes: 0L,
+    abort: (None : String?),
+  }
+  // 60 bytes is inside the budget: the record passes, no abort yet.
+  assert_true(scan_g.tick(10, 50))
+  assert_true(scan_g.abort is None)
+  // The next 60 bytes cross the 100-byte budget on record two.
+  assert_false(scan_g.tick(10, 50))
+  match scan_g.abort {
+    Some(m) => assert_true(m.contains("scan budget exceeded"))
+    None => panic()
+  }
+  // A generous budget keeps the same records flowing.
+  let qg2 : QueryGuard = {
+    t0: now_ms(),
+    timeout: 0L,
+    budget: 10_000L,
+    scanned: 0L,
+    segs: 0,
+  }
+  let scan_g2 : ScanGuard = {
+    qg: qg2,
+    seen: 0,
+    win_bytes: 0L,
+    abort: (None : String?),
+  }
+  assert_true(scan_g2.tick(100, 900))
+  assert_true(scan_g2.abort is None)
+}
+
+///|
 fn test_ingest_options() -> IngestOptions {
   {
     format: "lines",
