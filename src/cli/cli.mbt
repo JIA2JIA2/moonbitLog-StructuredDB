@@ -230,6 +230,7 @@
 ///   aggregate <dir> [--by key|value|kind|hour|prefix:N] [--kv-field <name>]
 ///                    [--match <text>] [--top N] [--json]
 ///                    [--quantile <field>] [--since <ts>] [--until <ts>]
+///                    [--require-time]
 ///                                    multi-dimensional count aggregation;
 ///                                    with --quantile, report count/min/avg/
 ///                                    p50/p95/p99/max of the numeric field
@@ -241,7 +242,7 @@
 ///                                    the query slot/timeout/scan budget and
 ///                                    does not hold the writer lock
 ///   cluster <dir> [--match <text>] [--top N] [--stacks] [--json]
-///               [--since <ts>] [--until <ts>]
+///               [--since <ts>] [--until <ts>] [--require-time]
 ///                                    error clustering by normalized template;
 ///                                    --stacks merges frame lines into the
 ///                                    nearest matched header (frames are kept
@@ -255,7 +256,7 @@
 ///                                    to segments; shares the query guards and
 ///                                    scans without the writer lock
 ///   trend <dir> [--bucket minute|hour|day] [--match <text>] [--width N]
-///               [--since <ts>] [--until <ts>] [--json]
+///               [--since <ts>] [--until <ts>] [--json] [--require-time]
 ///               [--level-min <lv>] [--service <svc>]
 ///                                    time-bucket histogram as text bars
 ///                                    (or JSON lines with --json);
@@ -9437,40 +9438,14 @@ fn cmd_search(
   if field != "both" && field != "key" && field != "value" {
     raise @io.IoError::Invalid("invalid field: " + field + " (both|key|value)")
   }
-  // Forced time range (4.3): searches without an explicit --since are scoped
-  // to the default window unless --since 0 is given; --require-time rejects
-  // unbounded scans outright. `--from/--to` remain offset bounds.
-  let mut since_ts : Int64? = match since {
-    Some(s) => Some(parse_ts_arg("since", s))
-    None => None
-  }
-  let until_ts : Int64? = match until {
-    Some(s) => Some(parse_ts_arg("until", s))
-    None => None
-  }
-  match (since_ts, until_ts) {
-    (Some(lo), Some(hi)) => assert_time_window("search", lo, hi)
-    _ => ()
-  }
-  match since_ts {
-    Some(_) => ()
-    None =>
-      if require_time {
-        raise @io.IoError::Invalid(
-          "search requires --since (unbounded scans are disabled by --require-time); pass --since 0 to scan everything explicitly",
-        )
-      } else {
-        let win = query_window_ms()
-        if !json {
-          println(
-            "INFO search scoped to the last " +
-            (win / (1000 : Int64)).to_string() +
-            "s (default window; pass --since to override, --since 0 for everything)",
-          )
-        }
-        since_ts = Some(now_ms() - win)
-      }
-  }
+  // Forced time range (4.3): resolve --since/--until or the default window
+  // (with --until alone the window ends at that bound); --require-time rejects
+  // only the no-bound form. `--from/--to` remain offset bounds.
+  let (since_lo, until_hi) = resolve_time_window(
+    "search", since, until, require_time, json,
+  )
+  let since_ts : Int64? = Some(since_lo)
+  let until_ts : Int64? = Some(until_hi)
   let needle = @utf8.encode(text)
   // All inverted searches refine candidates by the original substring: the
   // token index proves every query token occurs (and prefixes match), but not
@@ -10142,6 +10117,70 @@ fn query_window_ms() -> Int64 raise @io.IoError {
 }
 
 ///|
+/// Resolve a retrieval command's effective time window (4.3): explicit
+/// `--since`/`--until`, or the default window. When only `--until` is given,
+/// the default window ends at that bound rather than at wall-clock now — a
+/// historical `--until 2000` used to produce an inverted window (error) in
+/// query/aggregate/cluster and a silent `(0 matches)` in search/trend. With
+/// `--require-time`, either bound is enough to avoid an unbounded scan; only
+/// supplying neither is rejected. `--since 0` remains the explicit
+/// full-history escape hatch.
+fn resolve_time_window(
+  cmd : String,
+  since : String?,
+  until : String?,
+  require_time : Bool,
+  json : Bool,
+) -> (Int64, Int64) raise @io.IoError {
+  let has_until = match until {
+    Some(_) => true
+    None => false
+  }
+  let until_ts : Int64 = match until {
+    Some(s) => parse_ts_arg("until", s)
+    None => TS_MAX
+  }
+  let since_ts : Int64 = match since {
+    Some(s) => parse_ts_arg("since", s)
+    None => {
+      if require_time && !has_until {
+        raise @io.IoError::Invalid(
+          cmd +
+          " requires --since or --until (unbounded scans are disabled by --require-time); pass --since 0 to scan everything explicitly",
+        )
+      }
+      let win = query_window_ms()
+      if !json {
+        if has_until {
+          println(
+            "INFO " +
+            cmd +
+            " scoped to the last " +
+            (win / (1000 : Int64)).to_string() +
+            "s ending at --until (pass --since to override, --since 0 for everything)",
+          )
+        } else {
+          println(
+            "INFO " +
+            cmd +
+            " scoped to the last " +
+            (win / (1000 : Int64)).to_string() +
+            "s (default window; pass --since to override, --since 0 for everything)",
+          )
+        }
+      }
+      if has_until {
+        until_ts - win
+      } else {
+        now_ms() - win
+      }
+    }
+  }
+  assert_time_window(cmd, since_ts, until_ts)
+  (since_ts, until_ts)
+}
+
+///|
 /// Reject an inverted event-time window (4.3 fourth round): `--since` after
 /// `--until` mathematically scans the empty set, which every entry point
 /// reported as a plain "(0 matches)" — a swapped or mistyped argument
@@ -10268,34 +10307,7 @@ fn scan_time_bounds(
   require_time : Bool,
   json : Bool,
 ) -> (Int64, Int64) raise @io.IoError {
-  let lo : Int64 = match since {
-    Some(s) => parse_ts_arg("since", s)
-    None => {
-      if require_time {
-        raise @io.IoError::Invalid(
-          cmd +
-          " requires --since (unbounded scans are disabled by --require-time); pass --since 0 to scan everything explicitly",
-        )
-      }
-      let win = query_window_ms()
-      if !json {
-        println(
-          "INFO " +
-          cmd +
-          " scoped to the last " +
-          (win / (1000 : Int64)).to_string() +
-          "s (default window; pass --since to override, --since 0 for everything)",
-        )
-      }
-      now_ms() - win
-    }
-  }
-  let hi : Int64 = match until {
-    Some(s) => parse_ts_arg("until", s)
-    None => TS_MAX
-  }
-  assert_time_window(cmd, lo, hi)
-  (lo, hi)
+  resolve_time_window(cmd, since, until, require_time, json)
 }
 
 ///|
@@ -10311,10 +10323,11 @@ fn scan_time_bounds(
 /// skip whole segments via `min_ts`/`max_ts` without decoding, and with
 /// `--indexed` the equality/range conditions expand to field-column postings
 /// preselection before the full AND refinement.
-/// Forced time range (4.3): a query without an explicit `--since` degrades to
-/// the default window (last 24h, `MOONLOG_QUERY_WINDOW_MS`) instead of
-/// scanning unbounded; with `--require-time` such a query is rejected
-/// outright. `--since 0` is an explicit full scan and bypasses both.
+/// Forced time range (4.3): a query without either bound degrades to the
+/// default window (last 24h, `MOONLOG_QUERY_WINDOW_MS`) instead of scanning
+/// unbounded; with `--until` alone that window ends at the bound; with
+/// `--require-time` supplying neither bound is rejected outright. `--since 0`
+/// is an explicit full scan and bypasses both.
 /// `--limit` stops early; without it the result set is capped at
 /// `MOONLOG_MAX_RESULTS` (default 1000, `--limit -1` removes the cap) and
 /// the summary marks the truncation. With `--sort-by-time`, matches are
@@ -10377,28 +10390,14 @@ fn cmd_query(
     Some(s) => Some(@utf8.encode(s))
     None => None
   }
-  // 4.3 forced time range: no unbounded scans. Without an explicit `--since`
-  // the query degrades to the default window, or (with `--require-time`) is
-  // rejected. `--since 0` is explicit and scans everything.
-  let since_ts : Int64? = match since {
-    Some(s) => Some(parse_ts_arg("since", s))
-    None =>
-      if require_time {
-        raise @io.IoError::Invalid(
-          "query requires --since (unbounded scans are disabled by --require-time); pass --since 0 to scan everything explicitly",
-        )
-      } else {
-        let win = query_window_ms()
-        if !json {
-          println(
-            "INFO query scoped to the last " +
-            (win / (1000 : Int64)).to_string() +
-            "s (default window; pass --since to override, --since 0 for everything)",
-          )
-        }
-        Some(now_ms() - win)
-      }
-  }
+  // 4.3 forced time range: explicit bounds, or the default window (ending at
+  // --until when only that is supplied); --require-time rejects only the
+  // no-bound form. `--since 0` is explicit and scans everything.
+  let (since_lo, until_hi) = resolve_time_window(
+    "query", since, until, require_time, json,
+  )
+  let since_ts : Int64? = Some(since_lo)
+  let until_ts : Int64? = Some(until_hi)
   // 4.6 query guard: concurrency slot, per-segment timeout and scan budget.
   acquire_query_slot(dir)
   // 6.2 tenant concurrency quota, shared with every analysis entry point.
@@ -10410,14 +10409,6 @@ fn cmd_query(
     budget: max_scan_bytes(),
     scanned: 0,
     segs: 0,
-  }
-  let until_ts : Int64? = match until {
-    Some(s) => Some(parse_ts_arg("until", s))
-    None => None
-  }
-  match (since_ts, until_ts) {
-    (Some(lo), Some(hi)) => assert_time_window("query", lo, hi)
-    _ => ()
   }
   let min_rank : Int32? = match level_min {
     Some(s) => {
@@ -11360,6 +11351,7 @@ fn cmd_aggregate(
   quantile : String?,
   since : String?,
   until : String?,
+  require_time : Bool,
 ) -> Unit raise @io.IoError {
   let scope = active_scope(dir)
   let top_n = match top {
@@ -11403,29 +11395,12 @@ fn cmd_aggregate(
   }
   // Time scoping (5.1): aggregations are bounded like query/search (4.3) and
   // pushed down to segment min_ts/max_ts. `--since 0` is an explicit
-  // full-history aggregation; otherwise the default window applies.
-  let since_ts : Int64? = match since {
-    Some(s) => Some(parse_ts_arg("since", s))
-    None => {
-      let win = query_window_ms()
-      if !json {
-        println(
-          "INFO aggregate scoped to the last " +
-          (win / (1000 : Int64)).to_string() +
-          "s (default window; pass --since to override, --since 0 for everything)",
-        )
-      }
-      Some(now_ms() - win)
-    }
-  }
-  let until_ts : Int64? = match until {
-    Some(s) => Some(parse_ts_arg("until", s))
-    None => None
-  }
-  match (since_ts, until_ts) {
-    (Some(lo), Some(hi)) => assert_time_window("aggregate", lo, hi)
-    _ => ()
-  }
+  // full-history aggregation; --until alone ends the default window there.
+  let (agg_lo, agg_hi) = resolve_time_window(
+    "aggregate", since, until, require_time, json,
+  )
+  let since_ts : Int64? = Some(agg_lo)
+  let until_ts : Int64? = Some(agg_hi)
   // 5.1 production guards: share the 4.6 query slot/guard and scan outside
   // the writer lock, so a slow aggregation does not stall ingestion.
   acquire_query_slot(dir)
@@ -11804,7 +11779,11 @@ fn cmd_dashboard(
   let now = now_ms()
   let from_ts = match since_ts {
     Some(f) => f
-    None => now - last_ms
+    None =>
+      match until_ts {
+        Some(u) => u - last_ms
+        None => now - last_ms
+      }
   }
   let to_ts = match until_ts {
     Some(u) => u
@@ -13360,6 +13339,7 @@ fn cmd_cluster(
   since : String?,
   until : String?,
   min_count : String?,
+  require_time : Bool,
 ) -> Unit raise @io.IoError {
   let scope = active_scope(dir)
   let top_n = match top {
@@ -13396,24 +13376,11 @@ fn cmd_cluster(
   )
   // Time scoping + guards (5.2): same window/pushdown/slot/guard template
   // as query/search/aggregate; clustering scans outside the writer lock.
-  let since_ts : Int64? = match since {
-    Some(s) => Some(parse_ts_arg("since", s))
-    None => {
-      let win = query_window_ms()
-      if !json {
-        println(
-          "INFO cluster scoped to the last " +
-          (win / (1000 : Int64)).to_string() +
-          "s (default window; pass --since to override, --since 0 for everything)",
-        )
-      }
-      Some(now_ms() - win)
-    }
-  }
-  let until_ts : Int64? = match until {
-    Some(s) => Some(parse_ts_arg("until", s))
-    None => None
-  }
+  let (clu_lo, clu_hi) = resolve_time_window(
+    "cluster", since, until, require_time, json,
+  )
+  let since_ts : Int64? = Some(clu_lo)
+  let until_ts : Int64? = Some(clu_hi)
   acquire_query_slot(dir)
   acquire_tenant_query_quota(dir)
   let qg : QueryGuard = {
@@ -13698,6 +13665,7 @@ fn cmd_trend(
   json : Bool,
   level_min : String?,
   service : String?,
+  require_time : Bool,
 ) -> Unit raise @io.IoError {
   let scope = active_scope(dir)
   if bucket != "minute" && bucket != "hour" && bucket != "day" {
@@ -13733,24 +13701,11 @@ fn cmd_trend(
   // Time scoping and guards (5.1): the histogram is bounded by the same
   // default window as query/search and pushed down to segment min_ts/max_ts;
   // it also shares the 4.6 slot/guard and scans outside the writer lock.
-  let since_ts : Int64? = match since {
-    Some(s) => Some(parse_ts_arg("since", s))
-    None => {
-      let win = query_window_ms()
-      if !json {
-        println(
-          "INFO trend scoped to the last " +
-          (win / (1000 : Int64)).to_string() +
-          "s (default window; pass --since to override, --since 0 for everything)",
-        )
-      }
-      Some(now_ms() - win)
-    }
-  }
-  let until_ts : Int64? = match until {
-    Some(s) => Some(parse_ts_arg("until", s))
-    None => None
-  }
+  let (tr_lo, tr_hi) = resolve_time_window(
+    "trend", since, until, require_time, json,
+  )
+  let since_ts : Int64? = Some(tr_lo)
+  let until_ts : Int64? = Some(tr_hi)
   acquire_query_slot(dir)
   acquire_tenant_query_quota(dir)
   let qg : QueryGuard = {
@@ -18734,11 +18689,14 @@ fn dispatch(args : Array[String]) -> Unit raise @io.IoError {
       let mut since : String? = (None : String?)
       let mut until : String? = (None : String?)
       let mut json = false
+      let mut require_time = false
       let mut i = 3
       while i < args.length() {
         let a = args[i]
         if a == "--json" {
           json = true
+        } else if a == "--require-time" {
+          require_time = true
         } else if a == "--by" && i + 1 < args.length() {
           by = args[i + 1]
           i = i + 1
@@ -18777,6 +18735,7 @@ fn dispatch(args : Array[String]) -> Unit raise @io.IoError {
         quantile,
         since,
         until,
+        require_time,
       )
     }
   } else if cmd == "cluster" {
@@ -18790,6 +18749,7 @@ fn dispatch(args : Array[String]) -> Unit raise @io.IoError {
       let mut since : String? = (None : String?)
       let mut until : String? = (None : String?)
       let mut min_count : String? = (None : String?)
+      let mut require_time = false
       let mut i = 3
       while i < args.length() {
         let a = args[i]
@@ -18803,6 +18763,8 @@ fn dispatch(args : Array[String]) -> Unit raise @io.IoError {
           stacks = true
         } else if a == "--json" {
           json = true
+        } else if a == "--require-time" {
+          require_time = true
         } else if a == "--since" && i + 1 < args.length() {
           since = Some(args[i + 1])
           i = i + 1
@@ -18826,6 +18788,7 @@ fn dispatch(args : Array[String]) -> Unit raise @io.IoError {
         since,
         until,
         min_count,
+        require_time,
       )
     }
   } else if cmd == "trend" {
@@ -18840,6 +18803,7 @@ fn dispatch(args : Array[String]) -> Unit raise @io.IoError {
       let mut json = false
       let mut level_min : String? = (None : String?)
       let mut service : String? = (None : String?)
+      let mut require_time = false
       let mut i = 3
       while i < args.length() {
         let a = args[i]
@@ -18860,6 +18824,8 @@ fn dispatch(args : Array[String]) -> Unit raise @io.IoError {
           i = i + 1
         } else if a == "--json" {
           json = true
+        } else if a == "--require-time" {
+          require_time = true
         } else if a == "--level-min" && i + 1 < args.length() {
           level_min = Some(args[i + 1])
           i = i + 1
@@ -18881,6 +18847,7 @@ fn dispatch(args : Array[String]) -> Unit raise @io.IoError {
         json,
         level_min,
         service,
+        require_time,
       )
     }
   } else if cmd == "dashboard" {

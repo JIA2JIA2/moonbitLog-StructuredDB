@@ -988,6 +988,61 @@ test "inverted sidecar rebuilds after the active segment grows (4.1)" {
 }
 
 ///|
+test "until-only degrades to a window ending at until (4.3)" {
+  let win = query_window_ms() catch { _ => panic() }
+  let (lo, hi) = resolve_time_window(
+    "query",
+    (None : String?),
+    Some("2000"),
+    false,
+    true,
+  ) catch {
+    _ => panic()
+  }
+  assert_eq(hi, 2000L)
+  assert_eq(lo, 2000L - win)
+  // A bounded --until also satisfies --require-time; only supplying neither
+  // bound is rejected.
+  let (lo2, hi2) = resolve_time_window(
+    "query",
+    (None : String?),
+    Some("2000"),
+    true,
+    true,
+  ) catch {
+    _ => panic()
+  }
+  assert_eq(lo2, 2000L - win)
+  assert_eq(hi2, 2000L)
+  let mut raised = false
+  ignore(
+    resolve_time_window("query", (None : String?), (None : String?), true, true),
+  ) catch {
+    e =>
+      match e {
+        @io.IoError::Invalid(msg) => {
+          raised = true
+          assert_true(msg.contains("--until"))
+        }
+        _ => ()
+      }
+  }
+  assert_true(raised)
+  // --since 0 remains the explicit full-history form.
+  let (lo3, hi3) = resolve_time_window(
+    "query",
+    Some("0"),
+    (None : String?),
+    true,
+    true,
+  ) catch {
+    _ => panic()
+  }
+  assert_eq(lo3, 0L)
+  assert_eq(hi3, TS_MAX)
+}
+
+///|
 fn test_ingest_options() -> IngestOptions {
   {
     format: "lines",
