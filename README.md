@@ -57,7 +57,7 @@
 
 - **`aggregate`**：key/value/kind/时间/键前缀/字段多维聚合 + `--quantile`（p50/p95/p99）。分组字段与分位字段在同一次 logfmt 原地扫描中提取（只复制命中的值，JSON/引号值自动回退完整解析），纯整数毫秒样本走无分配快路径——10 万条 KV 记录的 `--kv-field ... --quantile ...` 约 0.6s。
 - **`trend`/`dashboard`**：UTC 分桶直方图（`--bucket`/`--unit` 同义）；桶键用整数 epoch 起点计数、输出时才格式化标签，10 万条记录的分桶约 0.1s。值班面板含错误率、延迟分位数、维度切换（service/level/host/key）、峰值标注与可直接复制的 `--since/--until` 下钻。
-- **`cluster`**：数字/十六进制/引号串/`key=value` 归一为模板后聚类，跨语言堆栈归并，JSON message/level 感知，`--min-count` 过滤长尾。
+- **`cluster`**：数字/十六进制/引号串/`key=value` 归一为模板后聚类，裸 UUID 与 `Object@hash` 也归一，同一错误不会因每次请求的 trace/request id 分成多簇；`--stacks` 识别 Java/.NET/Node/Python/Go/Rust/PHP/Ruby 堆栈帧，Python 的异常尾行（`ValueError: ...`）与 Go 的无地址帧（`main.main()`）归入同一堆栈而不是新开簇；JSON message/level 感知，`--min-count` 过滤长尾。
 - **`anomalies`**：零规则自动检测 VOLUME_SPIKE / NEW_PATTERN / SEASONAL_DEVIATION / PATTERN_SPIKE（时长归一）。
 - **`alert`/`baseline`/`watch`**：阈值告警、z-score 基线、滑动窗口持续监控（firing/resolved 去抖、`--metric-stat avg|max|p95`、`--buffer-max`）。
 - **通知分发**：stdout / `--notify-file` / `--webhook` / `--dingtalk` / `--wecom` / `--email`+`--smtp-url`；`--snooze-until` 抑制、`--escalate-sec` 升级、`--re-alert-sec` 持续重提醒；curl `-f` 真实判定 HTTP 失败，`--notify-dry-run` 零真实投递。

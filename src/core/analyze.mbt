@@ -50,24 +50,43 @@ pub fn normalize_log_template(line : Bytes) -> Bytes {
 
 ///|
 fn normalize_template_token(t : Bytes, out : @buffer.Buffer) -> Unit {
+  let n = t.length()
   // key=value token: collapse the value unless it is a common enum word.
   let mut eq = -1
   let mut j = 0
-  while j < t.length() {
+  while j < n {
     if t.at(j).to_int() == 61 {
       eq = j
       break
     }
     j = j + 1
   }
-  if eq > 0 &&
-    eq + 1 < t.length() &&
-    !reserved_enum_value(slice(t, eq + 1, t.length())) {
+  if eq > 0 && eq + 1 < n && !reserved_enum_value(slice(t, eq + 1, n)) {
     out.write_bytes(slice(t, 0, eq))
     out.write_bytes(b"=<v>")
     return
   }
-  let n = t.length()
+  // 5.2 per-event identifiers: a bare UUID or a long hex token (object
+  // hash `@1a2b3c4d`, request/trace id without a key) varies between
+  // otherwise identical errors and used to split one stack into a cluster
+  // per request. Both collapse before the digit run can shred them.
+  if uuid_like(t) {
+    out.write_bytes(b"<uuid>")
+    return
+  }
+  let hash_prefix = if n > 0 &&
+    (t.at(0).to_int() == 64 || t.at(0).to_int() == 36) {
+    1
+  } else {
+    0
+  }
+  if n - hash_prefix >= 8 && long_hex_body(t, hash_prefix) {
+    if hash_prefix > 0 {
+      out.write_byte(t.at(0))
+    }
+    out.write_bytes(b"<hex>")
+    return
+  }
   let mut i = 0
   while i < n {
     let b = t.at(i).to_int()
@@ -79,6 +98,14 @@ fn normalize_template_token(t : Bytes, out : @buffer.Buffer) -> Unit {
       // 0x1234 style hex run.
       out.write_bytes(b"<hex>")
       i = i + 2
+      while i < n && is_hex_digit(t.at(i).to_int()) {
+        i = i + 1
+      }
+    } else if (b == 64 || b == 36) && i + 9 <= n && long_hex_body(t, i + 1) {
+      // Object hash inside a qualified name: `java.lang.Object@1a2b3c4d`.
+      out.write_byte(t.at(i))
+      out.write_bytes(b"<hex>")
+      i = i + 1
       while i < n && is_hex_digit(t.at(i).to_int()) {
         i = i + 1
       }
@@ -102,6 +129,9 @@ fn normalize_template_token(t : Bytes, out : @buffer.Buffer) -> Unit {
           (t.at(i + 1).to_int() == 120 || t.at(i + 1).to_int() == 88) &&
           i + 2 < n &&
           is_hex_digit(t.at(i + 2).to_int()) {
+          break
+        }
+        if (c == 64 || c == 36) && i + 9 <= n && long_hex_body(t, i + 1) {
           break
         }
         i = i + 1
@@ -151,6 +181,51 @@ fn reserved_enum_value(v : Bytes) -> Bool {
 ///|
 fn is_hex_digit(b : Int32) -> Bool {
   (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+}
+
+///|
+/// Canonical 8-4-4-4-12 UUID spelling (hex groups separated by `-`), used by
+/// error clustering to keep per-request ids out of the template.
+fn uuid_like(t : Bytes) -> Bool {
+  if t.length() != 36 {
+    return false
+  }
+  let mut k = 0
+  while k < 36 {
+    let c = t.at(k).to_int()
+    if k == 8 || k == 13 || k == 18 || k == 23 {
+      if c != 45 {
+        return false
+      }
+    } else if !is_hex_digit(c) {
+      return false
+    }
+    k = k + 1
+  }
+  true
+}
+
+///|
+/// Whether `t[start..]` is a long all-hex run carrying at least one digit:
+/// `1a2b3c4d` and `@1a2b3c4d`, while a pure word like `deadbeef` (no digit)
+/// stays a word. Short hex runs (`ab12`) are left for the digit rule.
+fn long_hex_body(t : Bytes, start : Int32) -> Bool {
+  if start >= t.length() {
+    return false
+  }
+  let mut any_digit = false
+  let mut k = start
+  while k < t.length() {
+    let c = t.at(k).to_int()
+    if !is_hex_digit(c) {
+      return false
+    }
+    if c >= 48 && c <= 57 {
+      any_digit = true
+    }
+    k = k + 1
+  }
+  any_digit
 }
 
 ///|

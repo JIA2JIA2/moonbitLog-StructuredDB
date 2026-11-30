@@ -1588,3 +1588,43 @@ test "aggregate KV scan extracts fields in place and falls back safely (5.1)" {
   assert_true(qfb)
   assert_eq(q1, None)
 }
+
+///|
+test "error templates fold per-request ids but keep words (5.2)" {
+  assert_eq(
+    @core.normalize_log_template(
+      b"ERROR trace 550e8400-e29b-41d4-a716-446655440000 boom",
+    ),
+    b"ERROR trace <uuid> boom",
+  )
+  assert_eq(
+    @core.normalize_log_template(
+      b"ERROR object java.lang.Object@1a2b3c4d failed",
+    ),
+    b"ERROR object java.lang.Object@<hex> failed",
+  )
+  // A word made only of hex letters and no digit is still a word.
+  assert_eq(
+    @core.normalize_log_template(b"ERROR word deadbeef here"),
+    b"ERROR word deadbeef here",
+  )
+}
+
+///|
+test "PHP/Ruby frames and stack continuation headers are recognized (5.2)" {
+  assert_true(@core.is_stack_frame(b"#0 /app/x.php(10): foo()"))
+  assert_true(@core.is_stack_frame(b"#1 {main}"))
+  assert_true(@core.is_stack_frame(b"from /app/x.rb:10:in 'foo'"))
+  assert_false(@core.is_stack_frame(b"ValueError: bad payload"))
+  assert_false(@core.is_stack_frame(b"main.main()"))
+  assert_true(cluster_stack_header(b"Traceback (most recent call last):"))
+  assert_true(cluster_stack_header(b"panic: boom"))
+  assert_false(cluster_stack_header(b"ValueError: bad payload"))
+  // A date/time or level prefix starts a new record and closes the stack;
+  // the Python exception tail and Go address-less frames do not.
+  assert_true(cluster_log_header(b"2026-11-30 ERROR boom"))
+  assert_true(cluster_log_header(b"10:00:00 ERROR boom"))
+  assert_true(cluster_log_header(b"ERROR boom"))
+  assert_false(cluster_log_header(b"ValueError: bad payload"))
+  assert_false(cluster_log_header(b"main.main()"))
+}

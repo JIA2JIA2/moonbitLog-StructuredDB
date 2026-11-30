@@ -105,6 +105,20 @@ pub fn is_stack_frame(value : Bytes) -> Bool {
   if bytes_contains(part, b"(0x") {
     return true
   }
+  // PHP frame: `#0 /app/x.php(10): foo()` / `#1 {main}`. Before this was
+  // recognized, every PHP frame opened its own header and the frames were
+  // dropped from the stack count entirely.
+  if starts_at(value, i, e, b"#") &&
+    i + 1 < e &&
+    value.at(i + 1).to_int() >= 48 &&
+    value.at(i + 1).to_int() <= 57 {
+    return true
+  }
+  // Ruby frame: `from /app/x.rb:10:in 'foo'`.
+  if starts_at(value, i, e, b"from ") &&
+    (bytes_contains(part, b".rb:") || bytes_contains(part, b":in ")) {
+    return true
+  }
   // Rust numbered frame: "   0: std::panicking::begin_panic".
   let mut d = i
   while d < e {

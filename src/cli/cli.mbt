@@ -13716,6 +13716,144 @@ fn cluster_json_record(value : Bytes) -> (Bytes, Int32, Bytes, Int32)? {
 }
 
 ///|
+/// Skip leading spaces/tabs (stack lines are indented differently across
+/// runtimes).
+fn cluster_skip_ws(v : Bytes) -> Int32 {
+  let n = v.length()
+  let mut i = 0
+  while i < n {
+    let c = v.at(i).to_int()
+    if c == 32 || c == 9 {
+      i = i + 1
+    } else {
+      break
+    }
+  }
+  i
+}
+
+///|
+fn cluster_digit_at(v : Bytes, pos : Int32) -> Bool {
+  if pos >= v.length() {
+    return false
+  }
+  let c = v.at(pos).to_int()
+  c >= 48 && c <= 57
+}
+
+///|
+/// ASCII case-insensitive prefix compare at `pos`.
+fn cluster_ci_eq_at(v : Bytes, pos : Int32, w : Bytes) -> Bool {
+  if pos < 0 || pos + w.length() > v.length() {
+    return false
+  }
+  let mut k = 0
+  while k < w.length() {
+    let a = v.at(pos + k).to_int()
+    let b = w.at(k).to_int()
+    let la = if a >= 65 && a <= 90 { a + 32 } else { a }
+    let lb = if b >= 65 && b <= 90 { b + 32 } else { b }
+    if la != lb {
+      return false
+    }
+    k = k + 1
+  }
+  true
+}
+
+///|
+/// A word surrounded by log separators, case-insensitively. Requiring a
+/// boundary keeps `ValueError` (an exception tail) from looking like the
+/// level word `error`.
+fn cluster_has_spaced_word_ci(v : Bytes, w : Bytes) -> Bool {
+  let n = v.length()
+  let wl = w.length()
+  let mut k = 0
+  while k + wl <= n {
+    if cluster_ci_eq_at(v, k, w) {
+      let before_ok = k == 0 ||
+        ({
+          let c = v.at(k - 1).to_int()
+          c == 32 || c == 58 || c == 91 || c == 93 || c == 44
+        })
+      let after = k + wl
+      let after_ok = after == n ||
+        ({
+          let c = v.at(after).to_int()
+          c == 32 || c == 58 || c == 91 || c == 93 || c == 44
+        })
+      if before_ok && after_ok {
+        return true
+      }
+    }
+    k = k + 1
+  }
+  false
+}
+
+///|
+/// Header that opens a multi-line stack whose remaining lines are not all
+/// shaped as frames: Python prints the exception class last (`ValueError:
+/// ...`) and Go prints address-less frames (`main.main()`). Once open, a
+/// non-frame line continues the same cluster until a real log header arrives.
+fn cluster_stack_header(value : Bytes) -> Bool {
+  let s = cluster_skip_ws(value)
+  cluster_ci_eq_at(value, s, b"traceback (most recent call last)") ||
+  cluster_ci_eq_at(value, s, b"panic:") ||
+  cluster_ci_eq_at(value, s, b"fatal python error:") ||
+  cluster_ci_eq_at(value, s, b"exception in thread ")
+}
+
+///|
+/// A new log record header (date/time prefix or level word) ends an open
+/// stack. Continuation lines do not look like this, so they join the stack
+/// instead of splitting it into a second cluster.
+fn cluster_log_header(value : Bytes) -> Bool {
+  let s = cluster_skip_ws(value)
+  let n = value.length()
+  if s + 5 <= n &&
+    cluster_digit_at(value, s) &&
+    cluster_digit_at(value, s + 1) &&
+    cluster_digit_at(value, s + 2) &&
+    cluster_digit_at(value, s + 3) &&
+    value.at(s + 4).to_int() == 45 {
+    return true
+  }
+  if s + 9 <= n &&
+    cluster_digit_at(value, s) &&
+    cluster_digit_at(value, s + 1) &&
+    value.at(s + 2).to_int() == 58 &&
+    cluster_digit_at(value, s + 3) &&
+    cluster_digit_at(value, s + 4) &&
+    value.at(s + 5).to_int() == 58 &&
+    cluster_digit_at(value, s + 6) &&
+    cluster_digit_at(value, s + 7) {
+    return true
+  }
+  let levels : Array[Bytes] = [
+    b"error", b"warn", b"warning", b"info", b"debug", b"fatal", b"critical", b"trace",
+  ]
+  for w in levels {
+    if cluster_ci_eq_at(value, s, w) {
+      let e = s + w.length()
+      if e >= n {
+        return true
+      }
+      let c = value.at(e).to_int()
+      if c == 32 || c == 58 || c == 91 || c == 93 || c == 44 || c == 45 {
+        return true
+      }
+    }
+  }
+  for w in levels {
+    if cluster_has_spaced_word_ci(value, w) {
+      return true
+    }
+  }
+  false
+}
+
+///|
 fn cmd_cluster(
   dir : String,
   match_text : String?,
@@ -13786,6 +13924,10 @@ fn cmd_cluster(
   run_read_snapshot(dir, log => {
     let mut current : Bytes? = None
     let mut last_head : Bytes? = None
+    // True after a Traceback/panic header: the following non-frame lines are
+    // part of the same stack (Python's exception tail, Go's address-less
+    // frames) and must not open a second cluster.
+    let mut stack_open = false
     let mut abort_msg : String? = None
     for seg in log.segments {
       if abort_msg is Some(_) {
@@ -13846,7 +13988,10 @@ fn cmd_cluster(
           // stack (same stack + different messages/ids collapses) and count
           // the frame lines inside that record.
           match jrec {
-            Some((tpl, fr, sample, _)) =>
+            Some((tpl, fr, sample, _)) => {
+              // A JSON record carries its own stack: any open line-mode
+              // stack ended at this record.
+              stack_open = false
               if pass {
                 bump_bytes(counts, tpl)
                 let prev = match frames.get(tpl) {
@@ -13863,6 +14008,7 @@ fn cmd_cluster(
               } else {
                 current = None
               }
+            }
             None =>
               // Frames merge into the nearest preceding non-frame line even
               // when neither the frame nor that header contains the needle
@@ -13874,6 +14020,7 @@ fn cmd_cluster(
               // transparent, and truly stray frames fall back to their own
               // cluster.
               if blank_line(rec.value) {
+                stack_open = false
                 return
               } else if @core.is_stack_frame(rec.value) {
                 match current {
@@ -13889,6 +14036,34 @@ fn cmd_cluster(
                   None =>
                     bump_bytes(counts, @core.normalize_log_template(rec.value))
                 }
+              } else if stack_open &&
+                !cluster_log_header(rec.value) &&
+                !cluster_stack_header(rec.value) {
+                // Continuation of the open stack: Python prints `ValueError:
+                // ...` after its frames and Go prints `main.main()`, neither
+                // of which looks like a frame. Before this, each opened a new
+                // header cluster and the same stack landed in two or three
+                // clusters. A matching tail counts as the error record; an
+                // address-less frame adds to the frame total.
+                match current {
+                  Some(k) =>
+                    if pass {
+                      bump_bytes(counts, k)
+                      match samples.get(k) {
+                        None => samples.set(k, rec.value)
+                        Some(_) => ()
+                      }
+                    } else {
+                      bump_bytes(frames, k)
+                      if counts.get(k) is None && samples.get(k) is None {
+                        match last_head {
+                          Some(h) => samples.set(k, h)
+                          None => ()
+                        }
+                      }
+                    }
+                  None => ()
+                }
               } else {
                 let tpl = @core.normalize_log_template(rec.value)
                 if pass {
@@ -13896,6 +14071,7 @@ fn cmd_cluster(
                 }
                 current = Some(tpl)
                 last_head = Some(rec.value)
+                stack_open = cluster_stack_header(rec.value)
                 if pass {
                   match samples.get(tpl) {
                     None => samples.set(tpl, rec.value)
