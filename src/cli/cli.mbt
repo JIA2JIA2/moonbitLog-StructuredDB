@@ -292,10 +292,15 @@
 ///            [--service <svc>] [--sigma N] [--min-count N] [--top N] [--json]
 ///                                    automatic anomaly detection (5.6) —
 ///                                    volume spikes, NEW error patterns vs
-///                                    the baseline period, hour-of-day
-///                                    seasonal deviations; no rules needed;
-///                                    KV/JSON values, --since/--until for
-///                                    historical triage
+///                                    the baseline period, pattern spikes and
+///                                    hour-of-day seasonal deviations; no
+///                                    rules needed; the baseline minute
+///                                    distribution includes quiet minutes (a
+///                                    sparse/flat baseline still surfaces a
+///                                    same-template burst; std=0 falls back
+///                                    to a Poisson sqrt(mean) scale); KV/JSON
+///                                    values, --service matches verbatim,
+///                                    --since/--until for historical triage
 ///   audit <dir> [--actor <name>] [--action <cmd>] [--decision allow|deny]
 ///               [--since ms] [--until ms] [--limit N] [--json] [--all]
 ///               [--verify] [--rotate --keep N]
@@ -13150,7 +13155,9 @@ fn cmd_anomalies(
               Some(s) => s
               None => rec.key
             }
-            if !ctx_name_eq(svc, sb) && !ctx_name_eq(rec.key, sb) {
+            // Values compare verbatim (case-insensitive); the field-name
+            // squash would merge checkout-api with checkout_api.
+            if !ctx_bytes_eq_ci(svc, sb) && !ctx_bytes_eq_ci(rec.key, sb) {
               return
             }
           }
@@ -13204,18 +13211,24 @@ fn cmd_anomalies(
       None => ()
     }
     // Detection 1: volume spikes in recent minute buckets.
-    let mut base_sum : Double = 0.0
-    let mut base_n : Double = 0.0
-    for k in base_min.keys() {
-      match base_min.get(k) {
-        Some(c) => {
-          base_sum = base_sum + c.to_double()
-          base_n = base_n + 1.0
-        }
-        None => ()
+    // Baseline minute distribution must include the quiet minutes. Counting
+    // only the minutes that happened to carry a record made a sparse
+    // baseline look flat: two records in two minutes gave mean=1, std=0 and
+    // z=0 for every recent minute, so a 50-record burst in one minute was
+    // never reported (NEW_PATTERN only fired when the message was new; the
+    // same template stayed invisible). Empty minutes contribute their zero
+    // to the mean and variance now, so a burst against a quiet baseline has
+    // a real z-score.
+    let base_minutes : Int64 = {
+      let m = (base_end - base_start) / (60000 : Int64)
+      if m < 1 {
+        (1 : Int64)
+      } else {
+        m
       }
     }
-    let base_mean = if base_n > 0.0 { base_sum / base_n } else { 0.0 }
+    let base_n = base_minutes.to_double()
+    let base_mean = base_total.to_double() / base_n
     let mut base_var : Double = 0.0
     for k in base_min.keys() {
       match base_min.get(k) {
@@ -13225,6 +13238,10 @@ fn cmd_anomalies(
         }
         None => ()
       }
+    }
+    let empty_minutes = base_n - base_min.length().to_double()
+    if empty_minutes > 0.0 {
+      base_var = base_var + empty_minutes * base_mean * base_mean
     }
     let base_std = if base_n > 1.0 {
       sqrt_double(base_var / (base_n - 1.0))
@@ -13237,6 +13254,12 @@ fn cmd_anomalies(
         Some(c) => {
           let z = if base_std > 0.0 {
             (c.to_double() - base_mean) / base_std
+          } else if base_mean > 0.0 {
+            // A perfectly flat baseline (every minute the same count) has
+            // sample std=0; without a floor every deviation would be
+            // invisible. Counts are Poisson, so sqrt(mean) is the natural
+            // scale: 5 vs a steady 1/minute gives z=4, 2 vs 1 gives z=1.
+            (c.to_double() - base_mean) / sqrt_double(base_mean)
           } else {
             0.0
           }
@@ -13386,6 +13409,8 @@ fn cmd_anomalies(
         rec_errors.to_string() +
         ",\"baseline_minute_buckets\":" +
         base_min.length().to_string() +
+        ",\"baseline_minutes\":" +
+        base_minutes.to_string() +
         ",\"baseline_days\":" +
         base_days.to_string() +
         "},\"volume_spikes\":["
@@ -13508,7 +13533,9 @@ fn cmd_anomalies(
         base_errors.to_string() +
         " errors / " +
         base_min.length().to_string() +
-        " minute buckets; recent " +
+        " minute buckets (" +
+        base_minutes.to_string() +
+        " baseline minutes); recent " +
         rec_total.to_string() +
         " records / " +
         rec_errors.to_string() +
