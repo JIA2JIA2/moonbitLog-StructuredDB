@@ -50,7 +50,7 @@
 - **`query`**：`--level`/`--service`/`--host`/`--trace-id`/`--contains`/`--where` AND 组合 + 时间窗 + `--limit`/`--json`；`--level-min`/`--level-max` 范围过滤；时间界经段级 `min_ts`/`max_ts` 下推，`--indexed` 将全部等值/范围条件展开为字段 posting 并**求交集**，候选集本身就是组合结果，`--explain` 可审计下推条件、候选数与跳段数。
 - **强制时间窗**：`query`/`search`/`scan` 族/`export-jsonl`/`aggregate`/`cluster`/`trend` 无时间范围时降级为最近 24h（`MOONLOG_QUERY_WINDOW_MS` 可调）；只给 `--until` 时窗口改为结束于该时刻（不再出现 inverted-window 报错或静默 0 结果）；`--require-time` 下必须给 `--since` 或 `--until`，`--since 0` 显式全表。
 - **`context`**：按 `--trace-id`/`--thread-id`（均支持 `auto`）/`--service` 关联同请求上下文，支持 `--sort-by-time`。auto 提取失败时明确报错，不再静默退化为“前后 N 条无关联日志”；`--before`/`--after` 负数、以及 TTL/compaction 留下的空洞 offset 都会被拒绝。跨段扫描按 offset 连续输出，`--sort-by-time` 按事件时间稳定排序（同时间保持 offset 顺序），命中锚点始终包含在内。
-- **`follow`**：live tail（200ms 轮询可调），支持游标续读、`--commit`、`--json`、`--match`/`--level-min`/`--service` 过滤，SIGTERM 输出终态统计。
+- **`follow`**：live tail（200ms 轮询可调），支持游标续读、`--commit`、`--json`、`--match`/`--level-min`/`--service` 过滤，SIGTERM 输出终态统计。默认每批输出后 flush，因此端到端延迟按轮询间隔（默认 200ms）有界，重定向到管道/文件也不会卡在 stdio 块缓冲里；`--flush` 进一步逐条刷新，`--no-flush` 关闭批次刷新以换取吞吐。
 - **查询保护**：`QueryGuard` 四重防线——执行超时、扫描预算、结果上限、快照读 + `QLOCK` 并发槽；扫描不阻塞写入。
 
 ### 分析与告警（5.x）

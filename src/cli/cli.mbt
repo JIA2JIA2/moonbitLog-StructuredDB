@@ -107,15 +107,19 @@
 ///                                    optional fast fsck every N cycles
 ///   follow <dir> [start|-|tail] [--once] [--commit] [--json]
 ///            [--name <cursor>] [--match <text>] [--level-min <lv>]
-///            [--service <svc>] [--flush]
+///            [--service <svc>] [--flush|--no-flush]
 ///                                    print new records as they are appended
 ///                                    (live tail); the filters narrow the
 ///                                    printed stream without moving the
 ///                                    cursor and understand JSON/KV values —
-///                                    end-to-end latency is bounded by the
-///                                    poll interval (default 200ms), and the
-///                                    closing summary reports filtered count
-///                                    and max live lag (with --json the
+///                                    output is flushed each poll batch by
+///                                    default, so the end-to-end latency is
+///                                    bounded by the poll interval (default
+///                                    200ms) even into a pipe or file;
+///                                    --flush forces a per-record flush and
+///                                    --no-flush restores full buffering;
+///                                    the closing summary reports filtered
+///                                    count and max live lag (with --json the
 ///                                    summary goes to stderr, keeping stdout
 ///                                    a clean JSONL stream)
 ///   ingest <dir> <file> [--follow] [--once] [--fifo] [--format lines|kv]
@@ -1273,7 +1277,12 @@ fn[T] run_read_snapshot(
 ) -> T raise @io.IoError {
   ignore(@backend_native.ensure_dir(dir))
   let lock = @backend_native.DirLock::acquire_timeout(dir, false, lock_timeout)
-  let log = open_log(dir)
+  let log = open_log(dir) catch {
+    e => {
+      lock.release()
+      raise e
+    }
+  }
   lock.release()
   let result = action(log)
   close_log(log)
@@ -6375,9 +6384,13 @@ fn follow_lower_ascii(s : Bytes) -> Bytes {
 /// End-to-end latency is bounded by the poll interval (default 200ms,
 /// `MOONLOG_FOLLOW_INTERVAL`); while records keep arriving the follower
 /// re-polls immediately (1ms yield) instead of sleeping out the interval.
-/// `--flush` makes every printed record hit stdout immediately (the C
-/// runtime buffers pipes/files) so pipelines and redirect targets observe
-/// records in real time.
+/// Output is flushed once per poll batch by default: the C runtime buffers
+/// stdout when it is a pipe or file, so without a flush a low-traffic tail
+/// could sit in the 4KB block buffer for seconds even though the record was
+/// already fetched — the end-to-end latency SLA would hold on a terminal but
+/// silently break in every production pipeline. `--flush` additionally
+/// flushes after every record (tail -f of a single trickling stream),
+/// `--no-flush` opts back into full buffering for throughput-only consumers.
 fn cmd_follow(
   dir : String,
   start : String,
@@ -6389,6 +6402,7 @@ fn cmd_follow(
   level_min : String?,
   service : String?,
   flush : Bool,
+  no_flush : Bool,
 ) -> Unit raise @io.IoError {
   // 6.2 tenant concurrency quota: a resident follower holds a process and a
   // poll loop for as long as it runs, so it must count against the role's
@@ -6402,7 +6416,12 @@ fn cmd_follow(
       false,
       lock_timeout_ms(),
     )
-    let log = open_log(dir)
+    let log = open_log(dir) catch {
+      e => {
+        lock.release()
+        raise e
+      }
+    }
     from = log.next_offset()
     close_log(log)
     lock.release()
@@ -6451,7 +6470,15 @@ fn cmd_follow(
       false,
       lock_timeout_ms(),
     )
-    let log = open_log(dir)
+    // A corrupt MANIFEST or a vanished segment raises here; release the
+    // directory lock on that path too, or one bad poll wedges every later
+    // writer behind a leaked flock (same failure run_locked already guards).
+    let log = open_log(dir) catch {
+      e => {
+        lock.release()
+        raise e
+      }
+    }
     let next = log.next_offset()
     lock.release()
     let had_new = next > from
@@ -6549,6 +6576,14 @@ fn cmd_follow(
           None => @backend_native.save_cursor(dir, from)
         }
       }
+      // Batch flush (4.5): only `--flush` used to push records out, so a
+      // piped/file stdout kept them in the C block buffer until it filled —
+      // a quiet production stream looked stalled for seconds. One flush per
+      // poll batch keeps the observed latency at the poll interval while
+      // staying far cheaper than a per-record flush.
+      if flush || !no_flush {
+        @backend_native.flush_stdout()
+      }
     }
     close_log(log)
     if once {
@@ -6579,7 +6614,7 @@ fn cmd_follow(
   } else {
     println(summary)
   }
-  if flush {
+  if flush || !no_flush {
     @backend_native.flush_stdout()
   }
 }
@@ -17942,6 +17977,7 @@ fn dispatch(args : Array[String]) -> Unit raise @io.IoError {
     let mut level_min : String? = (None : String?)
     let mut service : String? = (None : String?)
     let mut flush = false
+    let mut no_flush = false
     let mut i = 3
     while i < args.length() {
       let a = args[i]
@@ -17965,6 +18001,8 @@ fn dispatch(args : Array[String]) -> Unit raise @io.IoError {
         i = i + 1
       } else if a == "--flush" {
         flush = true
+      } else if a == "--no-flush" {
+        no_flush = true
       } else if a.length() >= 2 && a[0].to_int() == 45 && a[1].to_int() == 45 {
         raise @io.IoError::Invalid("unknown follow option: " + a)
       } else {
@@ -17983,6 +18021,7 @@ fn dispatch(args : Array[String]) -> Unit raise @io.IoError {
       level_min,
       service,
       flush,
+      no_flush,
     )
   } else if cmd == "ingest" {
     if args.length() < 4 {

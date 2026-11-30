@@ -1096,6 +1096,85 @@ test "context rejects negative sides and missing auto correlation (4.4)" {
 }
 
 ///|
+test "follow once consumes filtered records and advances the cursor (4.5)" {
+  let dir = "/tmp/moonlog-wbtest-follow"
+  remove_tree(dir)
+  ignore(@backend_native.ensure_dir(dir))
+  let log = @backend_native.open_log_dir(dir, (1_000_000 : Int64))
+  ignore(log.append(b"svc-a", b"level=info msg=needle", 1L))
+  ignore(log.append(b"svc-a", b"level=error msg=other", 2L))
+  @backend_native.flush_meta(dir, log)
+  for s in log.segments {
+    s.writer.close()
+  }
+  @backend_native.save_named_cursor(dir, "follow-probe", (0 : UInt64))
+  // Neither record passes --match needle AND --level-min error, yet the
+  // filtered stream must consume them: a committing follower that stalled
+  // at the first filtered record would replay the backlog forever.
+  cmd_follow(
+    dir,
+    "-",
+    true,
+    true,
+    false,
+    Some("follow-probe"),
+    Some("needle"),
+    Some("error"),
+    None,
+    false,
+    false,
+  )
+  assert_eq(
+    @backend_native.load_named_cursor(dir, "follow-probe"),
+    (2 : UInt64),
+  )
+  // Resuming from the cursor with nothing new must be a no-op, not a
+  // rewind or an extra commit.
+  cmd_follow(
+    dir,
+    "-",
+    true,
+    true,
+    false,
+    Some("follow-probe"),
+    Some("needle"),
+    Some("error"),
+    None,
+    false,
+    false,
+  )
+  assert_eq(
+    @backend_native.load_named_cursor(dir, "follow-probe"),
+    (2 : UInt64),
+  )
+  // A record that passes both filters still advances it to the new end.
+  let log2 = @backend_native.open_log_dir(dir, (1_000_000 : Int64))
+  ignore(log2.append(b"svc-a", b"level=error msg=needle", 3L))
+  @backend_native.flush_meta(dir, log2)
+  for s in log2.segments {
+    s.writer.close()
+  }
+  cmd_follow(
+    dir,
+    "-",
+    true,
+    true,
+    false,
+    Some("follow-probe"),
+    Some("needle"),
+    Some("error"),
+    None,
+    false,
+    false,
+  )
+  assert_eq(
+    @backend_native.load_named_cursor(dir, "follow-probe"),
+    (3 : UInt64),
+  )
+  remove_tree(dir)
+}
+
+///|
 fn test_ingest_options() -> IngestOptions {
   {
     format: "lines",
