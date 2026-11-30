@@ -278,6 +278,73 @@ test "inverted token intersection narrows CJK and phrase candidates (4.1)" {
 }
 
 ///|
+test "field-column intersections execute combined filters in the segment (4.2)" {
+  let store = @backend_mem.MemLog::new()
+  let seg : @segment.Segment[@backend_mem.MemLog, @backend_mem.MemLog] = @segment.Segment::new(
+    store,
+    store,
+    (0 : UInt64),
+  )
+  ignore(
+    seg.append(
+      b"orders",
+      b"level=error service=orders host=h1 trace_id=t1",
+      (1 : Int64),
+    ) catch {
+      _ => panic()
+    },
+  )
+  ignore(
+    seg.append(
+      b"orders",
+      b"level=info service=orders host=h1 trace_id=t2",
+      (2 : Int64),
+    ) catch {
+      _ => panic()
+    },
+  )
+  ignore(
+    seg.append(
+      b"cart",
+      b"level=error service=cart host=h2 trace_id=t1",
+      (3 : Int64),
+    ) catch {
+      _ => panic()
+    },
+  )
+  ignore(
+    seg.append(b"pay", b"level=warn host=h9", (4 : Int64)) catch {
+      _ => panic()
+    },
+  )
+  seg.build_inv_index()
+  let combo : Array[(Array[Bytes], Array[Bytes], Bool)] = [
+    ([b"level"], [b"error"], false),
+    ([b"service"], [b"orders"], false),
+    ([b"host"], [b"h1"], false),
+    ([b"trace_id"], [b"t1"], false),
+  ]
+  assert_eq(seg.inv_fields_intersection_postings(combo), [0])
+  // A level range is a union of its rank values; combining it with service
+  // still excludes the cart record.
+  let range : Array[(Array[Bytes], Array[Bytes], Bool)] = [
+    ([b"level"], [b"error", b"info"], false),
+    ([b"service"], [b"orders"], false),
+  ]
+  assert_eq(seg.inv_fields_intersection_postings(range), [0, 1])
+  // Non-schema service falls back to the __key__ column.
+  let key_service : Array[(Array[Bytes], Array[Bytes], Bool)] = [
+    ([b"service"], [b"pay"], true),
+  ]
+  assert_eq(seg.inv_fields_intersection_postings(key_service), [3])
+  let no_match : Array[(Array[Bytes], Array[Bytes], Bool)] = [
+    ([b"level"], [b"error"], false),
+    ([b"trace_id"], [b"missing"], false),
+  ]
+  assert_eq(seg.inv_fields_intersection_postings(no_match).length(), 0)
+}
+
+///|
 test "field columns normalize aliases, JSON and value case (3.2)" {
   let store = @backend_mem.MemLog::new()
   let seg : @segment.Segment[@backend_mem.MemLog, @backend_mem.MemLog] = @segment.Segment::new(

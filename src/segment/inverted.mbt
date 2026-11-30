@@ -412,6 +412,60 @@ pub fn[W, R] Segment::inv_tokens_intersection_postings(
 }
 
 ///|
+/// Intersection of all structured filter postings for one segment (4.2): each
+/// filter is a union over its name/value case variants (and the `__key__`
+/// column for service), and a record must appear in every filter's union. This
+/// is the storage-layer execution of the combined AND: the caller only refines
+/// the returned candidates, instead of fetching the shortest list and
+/// rechecking every other condition per record. An empty result means the
+/// segment cannot match (no posting for one condition, or no common record).
+pub fn[W, R] Segment::inv_fields_intersection_postings(
+  self : Segment[W, R],
+  filters : Array[(Array[Bytes], Array[Bytes], Bool)],
+) -> Array[Int32] {
+  if filters.length() == 0 {
+    return []
+  }
+  let counts : @hashmap.HashMap[Int32, Int32] = @hashmap.HashMap::HashMap([])
+  for f in filters {
+    let (names, vals, also_key) = f
+    let set : @hashmap.HashMap[Int32, Bool] = @hashmap.HashMap::HashMap([])
+    for name in names {
+      for v in vals {
+        for i in self.inv_field_postings(name, v) {
+          set.set(i, true)
+        }
+      }
+    }
+    if also_key {
+      for v in vals {
+        for i in self.inv_field_postings(b"__key__", v) {
+          set.set(i, true)
+        }
+      }
+    }
+    if set.length() == 0 {
+      return []
+    }
+    set.each(fn(i, _) {
+      counts.set(
+        i,
+        match counts.get(i) {
+          Some(c) => c + 1
+          None => 1
+        },
+      )
+    })
+  }
+  let out : Array[Int32] = []
+  counts.each(fn(i, c) { if c == filters.length() { out.push(i) } })
+  out
+  .mut_view()
+  .sort_by(fn(a, b) { if a < b { -1 } else if a > b { 1 } else { 0 } })
+  out
+}
+
+///|
 /// Write a LEB128 varint (3.3 columnar compression): postings are stored as
 /// deltas of the strictly increasing record indices, so most deltas fit in
 /// one byte instead of a fixed 4-byte word.

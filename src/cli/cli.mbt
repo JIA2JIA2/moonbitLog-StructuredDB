@@ -10323,9 +10323,10 @@ fn scan_time_bounds(
 /// arrival (offset) order — the standard answer to out-of-order delivery.
 /// With `--indexed`, **every** equality/range condition is pushed down: each
 /// expands to per-segment field-column postings (`name=value`, service also
-/// via the record key); an empty posting means the segment cannot match, and
-/// the shortest posting becomes the candidate set before the full AND
-/// refinement. `--explain` prints the pushed conditions, candidate count and
+/// via the record key), the posting unions are intersected, and a record must
+/// appear in every pushed condition before the full AND refinement — the
+/// candidate set itself is the combination, not just the shortest list.
+/// `--explain` prints the pushed conditions, candidate count and
 /// skipped-segment count so the storage-level execution can be audited. No
 /// condition falls back to the linear scan. Output is the standard record
 /// line, or JSON with `--json`. Non-schema records still match `--service`
@@ -10445,9 +10446,9 @@ fn cmd_query(
       }
     None => default_max_results()
   }
-  // --indexed: the most selective given condition (equality or a level rank
-  // range expanded over the five known levels) preselects candidates through
-  // the per-segment field-column index; the full AND refinement still runs.
+  // --indexed: every equality/range condition (including a level-rank range
+  // expanded over the five known levels) expands to field-column postings;
+  // their intersection preselects candidates before the full AND refinement.
   let has_level_cond = match level_b {
     Some(_) => true
     None =>
@@ -10638,67 +10639,22 @@ fn cmd_query(
         qg.check(seg.size)
         // Fields half only: `--indexed` probes field columns, not terms.
         ensure_seg_inv(dir, seg, 1, active=seg.next_offset == log.next_offset())
-        // All AND conditions are pushed down: each produces a per-segment
-        // posting union; an empty union means the segment cannot match, and
-        // the shortest union becomes the candidate set (the remaining
-        // conditions are verified by schema_matches below).
-        let mut best : Array[UInt64]? = None
-        let mut best_len : Int32 = 0
-        let mut seg_empty = false
-        for f in idx_filters {
-          let (fnames, fvals, also_key) = f
-          let set : @hashmap.HashMap[UInt64, Bool] = @hashmap.HashMap::HashMap([])
-          for fname in fnames {
-            for v in fvals {
-              for i2 in seg.inv_field_postings(fname, v) {
-                set.set(seg.base_offset + i2.to_uint64(), true)
-              }
-            }
-          }
-          if also_key {
-            for v in fvals {
-              for i2 in seg.inv_field_postings(b"__key__", v) {
-                set.set(seg.base_offset + i2.to_uint64(), true)
-              }
-            }
-          }
-          let arr : Array[UInt64] = []
-          set.each(fn(k, _) { arr.push(k) })
-          if arr.length() == 0 {
-            seg_empty = true
-            break
-          }
-          let have = match best {
-            Some(_) => true
-            None => false
-          }
-          if !have || arr.length() < best_len {
-            best = Some(arr)
-            best_len = arr.length()
-          }
-        }
-        if seg_empty {
+        // All AND conditions are pushed down into the segment's field-column
+        // index: each filter unions its name/case/value variants (service also
+        // the __key__ column), and the helper returns only records present in
+        // every filter. The candidate set is the storage-layer combination,
+        // not just the shortest posting; the schema refinement below then
+        // confirms the parsed shapes.
+        let ix_cands = seg.inv_fields_intersection_postings(idx_filters)
+        if ix_cands.length() == 0 {
           skipped = skipped + 1
           continue
         }
-        let mut cands : Array[UInt64] = []
-        match best {
-          Some(a) => cands = a
-          None => ()
+        let cands : Array[UInt64] = []
+        for i2 in ix_cands {
+          cands.push(seg.base_offset + i2.to_uint64())
         }
         total_cands = total_cands + cands.length().to_int64()
-        cands
-        .mut_view()
-        .sort_by(fn(a, b) {
-          let d = a.compare(b)
-          if d < 0 {
-            -1
-          } else if d > 0 {
-            1
-          } else {
-            0
-          }
-        })
         let mut seen_cands : Int32 = 0
         for off in cands {
           seen_cands = seen_cands + 1
