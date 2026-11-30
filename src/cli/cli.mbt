@@ -346,9 +346,10 @@
 ///                                    a backup whose segments do not match
 ///                                    the manifest)
 ///   drill <dir> [--keep] [--json]    one-key recovery drill (6.5): backup ->
-///                                    restore -> verify -> reconcile records/
+///                                    restore -> verify + full record-by-record
+///                                    and sidecar byte reconciliation of
 ///                                    config/index/audit/batches -> report,
-///                                    then clean up
+///                                    then clean up; a failed drill exits 1
 ///   selfmon <dir> [--json] [--exit-code]
 ///                                    independent health sweep (6.4): disk
 ///                                    watermark, writer backlog (crash
@@ -5259,12 +5260,13 @@ fn cmd_restore(
   json : Bool,
 ) -> Unit raise @io.IoError {
   let n = @backend_native.restore_log_dir(src, dst)
+  let mut verify_ok = true
   run_locked(dst, false, () => {
     let log = open_log(dst)
     let report = log.verify_fast()
+    verify_ok = report.first_bad_offset is None &&
+      report.first_bad_checksum is None
     if json {
-      let ok = report.first_bad_offset is None &&
-        report.first_bad_checksum is None
       println(
         "{\"segments\":" +
         n.to_string() +
@@ -5275,7 +5277,7 @@ fn cmd_restore(
         ",\"records\":" +
         report.records.to_string() +
         ",\"status\":\"" +
-        (if ok { "ok" } else { "fail" }) +
+        (if verify_ok { "ok" } else { "fail" }) +
         "\"}}",
       )
     } else {
@@ -5296,6 +5298,14 @@ fn cmd_restore(
   // bootstraps the target, whose audit-enablement state arrives with the
   // backup itself.
   audit_log(dst, audit_actor(dst), "restore", "allow", "from " + src)
+  // A restored copy that cannot pass its own verify is not a successful
+  // recovery: the restore command used to print verify status=fail and still
+  // exit 0, so a scripted recovery would promote a corrupt copy. The audit
+  // event above still records the attempt; the non-zero exit marks the
+  // outcome for the operator/scheduler.
+  if !verify_ok {
+    @backend_native.exit_process(1)
+  }
 }
 
 ///|
@@ -5344,6 +5354,45 @@ fn drill_sidecar_stats(dir : String) -> (Int32, Int64) {
     }
   }
   (files, bytes)
+}
+
+///|
+/// Sidecar file names of `dir` (`.log.inv`/`.log.index`/`.log.keys`) for the
+/// drill's content reconciliation.
+fn drill_sidecar_names(dir : String) -> Array[String] {
+  let names = @backend_native.list_dir(dir) catch { _ => [] }
+  let out : Array[String] = []
+  for name in names {
+    if name.has_suffix(".log.inv") ||
+      name.has_suffix(".log.index") ||
+      name.has_suffix(".log.keys") {
+      out.push(name)
+    }
+  }
+  out
+}
+
+///|
+/// Byte-for-byte sidecar reconciliation (6.5): comparing only the file count
+/// and total bytes let a restored index file that was replaced with different
+/// bytes of the same size pass as "index ok" — a drill that proves the index
+/// backup is lossless must compare the content, not just its footprint.
+fn drill_sidecar_check(bak : String, rst : String) -> Bool {
+  let src_names = drill_sidecar_names(bak)
+  let dst_names = drill_sidecar_names(rst)
+  if src_names.length() != dst_names.length() {
+    return false
+  }
+  for name in src_names {
+    if !@backend_native.file_exists(rst + "/" + name) {
+      return false
+    }
+    if @backend_native.read_file(bak + "/" + name) !=
+      @backend_native.read_file(rst + "/" + name) {
+      return false
+    }
+  }
+  true
 }
 
 ///|
@@ -5533,6 +5582,8 @@ fn cmd_drill(dir : String, keep : Bool, json : Bool) -> Unit raise @io.IoError {
   let mut audit_chain_ok = true
   let mut batches_status = "absent"
   let mut spot_ok = false
+  let mut records_ok = false
+  let mut records_checked : Int64 = 0
   let mut index_ok = false
   let mut src_index_files = 0
   let mut src_index_bytes : Int64 = 0
@@ -5595,7 +5646,41 @@ fn cmd_drill(dir : String, keep : Bool, json : Bool) -> Unit raise @io.IoError {
     _ => false
   }
   spot_ok = spot
-  let data_ok = verify_ok && next_ok && verify_records == src_records && spot
+  // Full record reconciliation (6.5 sixth pass): first/last spot reads and a
+  // segment-level verify cannot see a middle payload byte flipped in an
+  // uncompressed segment (no per-record CRC, no stored segment checksum), so
+  // a restore that copied a record wrong still reported a clean drill. Walk
+  // every snapshot record and compare it with the restored copy at the same
+  // offset.
+  let mut full_records_ok = true
+  src_log.for_each_while((0 : UInt64), src_next, rec => {
+    let other : @core.Record? = rst_log.get(rec.offset) catch {
+      _ => (None : @core.Record?)
+    }
+    match other {
+      Some(other) =>
+        if rec.key == other.key &&
+          rec.value == other.value &&
+          rec.timestamp == other.timestamp &&
+          rec.is_delete() == other.is_delete() {
+          records_checked = records_checked + 1
+          true
+        } else {
+          full_records_ok = false
+          false
+        }
+      None => {
+        full_records_ok = false
+        false
+      }
+    }
+  })
+  records_ok = full_records_ok && records_checked == src_records.to_int64()
+  let data_ok = verify_ok &&
+    next_ok &&
+    verify_records == src_records &&
+    spot &&
+    records_ok
   config_status = drill_config_check(bak, rst)
   audit_status = drill_audit_check(bak, rst)
   let (a_f, a_b) = drill_audit_stats(bak)
@@ -5609,7 +5694,7 @@ fn cmd_drill(dir : String, keep : Bool, json : Bool) -> Unit raise @io.IoError {
   src_index_bytes = s_ib
   rst_index_files = r_if
   rst_index_bytes = r_ib
-  index_ok = s_if == r_if && s_ib == r_ib
+  index_ok = drill_sidecar_check(bak, rst)
   match_ok = data_ok &&
     config_status != "mismatch" &&
     index_ok &&
@@ -5648,6 +5733,10 @@ fn cmd_drill(dir : String, keep : Bool, json : Bool) -> Unit raise @io.IoError {
       src_records.to_string() +
       ",\"spot_read\":" +
       (if spot_ok { "true" } else { "false" }) +
+      ",\"records_match\":" +
+      (if records_ok { "true" } else { "false" }) +
+      ",\"records_checked\":" +
+      records_checked.to_string() +
       "},\"config\":\"" +
       config_status +
       "\",\"audit\":{\"files\":" +
@@ -5674,6 +5763,11 @@ fn cmd_drill(dir : String, keep : Bool, json : Bool) -> Unit raise @io.IoError {
       (if keep { "kept" } else { "removed" }) +
       "\"}",
     )
+    // A failed drill must fail the scheduler that runs it: reconciliation
+    // mismatches used to print status=fail and exit 0.
+    if !match_ok {
+      @backend_native.exit_process(1)
+    }
     return
   }
   println("DRILL status=" + status)
@@ -5687,7 +5781,11 @@ fn cmd_drill(dir : String, keep : Bool, json : Bool) -> Unit raise @io.IoError {
     " snapshot_records=" +
     src_records.to_string() +
     " spot_read=" +
-    (if spot_ok { "ok" } else { "fail" }),
+    (if spot_ok { "ok" } else { "fail" }) +
+    " records_match=" +
+    (if records_ok { "ok" } else { "fail" }) +
+    " records_checked=" +
+    records_checked.to_string(),
   )
   println("config: " + config_status)
   println(
@@ -5719,6 +5817,11 @@ fn cmd_drill(dir : String, keep : Bool, json : Bool) -> Unit raise @io.IoError {
     println("cleanup: scratch removed (use --keep to inspect)")
   } else {
     println("cleanup: kept (" + bak + ", " + rst + ")")
+  }
+  if !match_ok {
+    // Same exit-code contract as the JSON view: a failed recovery drill is a
+    // non-zero outcome for cron/on-call scripts.
+    @backend_native.exit_process(1)
   }
 }
 
