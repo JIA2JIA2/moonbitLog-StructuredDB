@@ -1481,3 +1481,110 @@ test "min_cursor_guard ignores ingest source positions (3.1)" {
   assert_eq(min_cursor_guard(dir), Some((5 : UInt64)))
   remove_tree(dir)
 }
+
+///|
+test "trend buckets clamp to UTC starts and negative timestamps (5.1)" {
+  assert_eq(trend_bucket_start(0L, "minute"), 0L)
+  assert_eq(trend_bucket_start(119_000L, "minute"), 60_000L)
+  assert_eq(trend_bucket_start(120_000L, "minute"), 120_000L)
+  assert_eq(trend_bucket_start(3_600_000L + 1L, "hour"), 3_600_000L)
+  assert_eq(trend_bucket_start(86_400_000L * 3L + 5L, "day"), 86_400_000L * 3L)
+  // format_utc has always folded negative timestamps into the epoch; the
+  // numeric key must agree or the printed label and the bucket diverge.
+  assert_eq(trend_bucket_start(-1L, "minute"), 0L)
+  assert_eq(trend_bucket_start(-90_000L, "hour"), 0L)
+}
+
+///|
+test "integer duration fast path matches parse_double on plain ms (5.1)" {
+  assert_eq(parse_duration_int_bytes(b"123"), Some(123.0))
+  assert_eq(parse_duration_int_bytes(b"-42"), Some(-42.0))
+  assert_eq(parse_duration_int_bytes(b"0"), Some(0.0))
+  assert_eq(parse_duration_int_bytes(b"0012"), Some(12.0))
+  // Fractions, exponents, units, signs/spaces and over-long integers take
+  // the general parser.
+  assert_eq(parse_duration_int_bytes(b"12.5"), None)
+  assert_eq(parse_duration_int_bytes(b"1e3"), None)
+  assert_eq(parse_duration_int_bytes(b"42ms"), None)
+  assert_eq(parse_duration_int_bytes(b"+5"), None)
+  assert_eq(parse_duration_int_bytes(b""), None)
+  assert_eq(parse_duration_int_bytes(b"1234567890123456"), None)
+  // The fast value equals the general parser for the same text.
+  assert_eq(parse_duration_int_bytes(b"1000"), parse_duration_ms("1000"))
+}
+
+///|
+test "aggregate KV scan extracts fields in place and falls back safely (5.1)" {
+  let svc_slot = @core.canonical_field(b"service")
+  let lat_slot = @core.canonical_field(b"latency")
+  let (v1, v2, fb) = ctx_scan_kv_two(
+    b"level=error service=svc0 latency=42 host=h0",
+    Some(b"service"),
+    Some(b"latency"),
+    svc_slot,
+    lat_slot,
+  )
+  assert_false(fb)
+  assert_eq(v1, Some(b"svc0"))
+  assert_eq(v2, Some(b"42"))
+  // Field names compare case-insensitively without copying.
+  let (c1, c2, fb2) = ctx_scan_kv_two(
+    b"SERVICE=svc1 LATENCY=7",
+    Some(b"service"),
+    Some(b"latency"),
+    svc_slot,
+    lat_slot,
+  )
+  assert_false(fb2)
+  assert_eq(c1, Some(b"svc1"))
+  assert_eq(c2, Some(b"7"))
+  // The last matching segment wins, same as the pair walk.
+  let (e1, _, fb3) = ctx_scan_kv_two(
+    b"service=a service=b latency=1",
+    Some(b"service"),
+    None,
+    svc_slot,
+    -1,
+  )
+  assert_false(fb3)
+  assert_eq(e1, Some(b"b"))
+  // Canonical alias spelling still resolves through the slot.
+  let trace_slot = @core.canonical_field(b"trace_id")
+  let (t1, _, fb4) = ctx_scan_kv_two(
+    b"trace.id=t1 msg=hello",
+    Some(b"trace_id"),
+    None,
+    trace_slot,
+    -1,
+  )
+  assert_false(fb4)
+  assert_eq(t1, Some(b"t1"))
+  // JSON and quoted values defer to the general flattener.
+  let json = b"{\"service\":\"svc3\",\"latency\":5}"
+  let (j1, j2, jfb) = ctx_scan_kv_two(
+    json,
+    Some(b"service"),
+    Some(b"latency"),
+    svc_slot,
+    lat_slot,
+  )
+  assert_true(jfb)
+  assert_eq(j1, None)
+  assert_eq(j2, None)
+  let (jv1, jv2) = ctx_extract_two_fields(
+    ctx_value_fields(json),
+    Some(b"service"),
+    Some(b"latency"),
+  )
+  assert_eq(jv1, Some(b"svc3"))
+  assert_eq(jv2, Some(b"5"))
+  let (q1, _, qfb) = ctx_scan_kv_two(
+    b"service=\"svc 4\" latency=9",
+    Some(b"service"),
+    Some(b"latency"),
+    svc_slot,
+    lat_slot,
+  )
+  assert_true(qfb)
+  assert_eq(q1, None)
+}

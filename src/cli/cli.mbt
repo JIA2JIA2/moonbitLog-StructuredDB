@@ -259,10 +259,12 @@
 ///                                    (--since 0 for everything), pushed down
 ///                                    to segments; shares the query guards and
 ///                                    scans without the writer lock
-///   trend <dir> [--bucket minute|hour|day] [--match <text>] [--width N]
+///   trend <dir> [--bucket|--unit minute|hour|day] [--match <text>] [--width N]
 ///               [--since <ts>] [--until <ts>] [--json] [--require-time]
 ///               [--level-min <lv>] [--service <svc>]
 ///                                    time-bucket histogram as text bars
+///                                    (--bucket and --unit are synonyms; the
+///                                    documented form is --unit)
 ///                                    (or JSON lines with --json);
 ///                                    --level-min/--service narrow the stream
 ///                                    via the unified schema (JSON and KV);
@@ -1587,17 +1589,196 @@ fn ctx_extract_field(pairs : Array[(Bytes, Bytes)], f : Bytes) -> Bytes? {
   let q_slot = @core.canonical_field(f)
   let mut found : Bytes? = None
   for pair in pairs {
-    let p_slot = @core.canonical_field(pair.0)
-    let km = if q_slot >= 0 && p_slot >= 0 {
-      q_slot == p_slot
-    } else {
-      follow_lower_ascii(pair.0) == follow_lower_ascii(f)
-    }
-    if km {
+    // Exact spelling first: it is the overwhelmingly common case and needs
+    // only a length check plus ASCII compare. Canonicalizing every pair name
+    // used to dominate aggregate/query field extraction even when the field
+    // was spelled exactly as requested.
+    if ctx_bytes_eq_ci(pair.0, f) {
       found = Some(pair.1)
+    } else if q_slot >= 0 {
+      let p_slot = @core.canonical_field(pair.0)
+      if p_slot >= 0 && p_slot == q_slot {
+        found = Some(pair.1)
+      }
     }
   }
   found
+}
+
+///|
+/// Extract up to two fields in one pass over the flattened pairs (5.1):
+/// `aggregate` needs the grouping field and the quantile field from the same
+/// record, and two separate `ctx_extract_field` calls walked the pairs and
+/// canonicalized every name twice. The last matching pair wins, matching
+/// `ctx_extract_field`. Either target may be absent; a shared target is
+/// resolved for both slots.
+fn ctx_extract_two_fields(
+  pairs : Array[(Bytes, Bytes)],
+  f1 : Bytes?,
+  f2 : Bytes?,
+) -> (Bytes?, Bytes?) {
+  let s1 = match f1 {
+    Some(f) => @core.canonical_field(f)
+    None => -1
+  }
+  let s2 = match f2 {
+    Some(f) => @core.canonical_field(f)
+    None => -1
+  }
+  let mut v1 : Bytes? = None
+  let mut v2 : Bytes? = None
+  for pair in pairs {
+    let lit1 = match f1 {
+      Some(f) => ctx_bytes_eq_ci(pair.0, f)
+      None => false
+    }
+    let lit2 = match f2 {
+      Some(f) => ctx_bytes_eq_ci(pair.0, f)
+      None => false
+    }
+    if lit1 {
+      v1 = Some(pair.1)
+    }
+    if lit2 {
+      v2 = Some(pair.1)
+    }
+    // Only pay for canonicalization when the literal spelling missed and the
+    // target has a slot (alias/container-prefixed names); exact spellings
+    // never reach this branch.
+    let need_slot1 = !lit1 && s1 >= 0
+    let need_slot2 = !lit2 && s2 >= 0
+    if need_slot1 || need_slot2 {
+      let p_slot = @core.canonical_field(pair.0)
+      if need_slot1 && p_slot >= 0 && p_slot == s1 {
+        v1 = Some(pair.1)
+      }
+      if need_slot2 && p_slot >= 0 && p_slot == s2 {
+        v2 = Some(pair.1)
+      }
+    }
+  }
+  (v1, v2)
+}
+
+///|
+/// Whether `data[start, end)` equals `f` ASCII-case-insensitively, without
+/// copying the slice (the hot compare inside the KV fast path).
+fn ctx_range_eq_ci(data : Bytes, start : Int32, end : Int32, f : Bytes) -> Bool {
+  if end - start != f.length() {
+    return false
+  }
+  let mut i = 0
+  while start + i < end {
+    let a = data.at(start + i).to_int()
+    let b = f.at(i).to_int()
+    let la = if a >= 65 && a <= 90 { a + 32 } else { a }
+    let lb = if b >= 65 && b <= 90 { b + 32 } else { b }
+    if la != lb {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
+/// Fast KV extraction for `aggregate` (5.1): `ctx_value_fields` allocated a
+/// copied slice for every key and value of every record (8 slices for the
+/// common 4-field line) before the extractor walked them. This scan walks the
+/// same logfmt segments in place, compares names without copying, and slices
+/// only the values that actually match. JSON values, brace-carrying values
+/// and quoted values fall back to the general flattener (`true`), so no shape
+/// changes meaning. A name whose exact spelling missed still resolves through
+/// its canonical slot (alias/container-prefixed names), slice-copying only
+/// that small name. The last matching segment wins, same as the pair walk.
+fn ctx_scan_kv_two(
+  value : Bytes,
+  f1 : Bytes?,
+  f2 : Bytes?,
+  slot1 : Int32,
+  slot2 : Int32,
+) -> (Bytes?, Bytes?, Bool) {
+  if @core.bytes_contains(value, b"{") {
+    return (None, None, true)
+  }
+  let n = value.length()
+  let mut v1 : Bytes? = None
+  let mut v2 : Bytes? = None
+  let mut seg_start = 0
+  let mut i = 0
+  let mut in_quotes = false
+  while i <= n {
+    let mut boundary = false
+    if i == n {
+      boundary = true
+    } else {
+      let c = value.at(i).to_int()
+      if c == 92 && i + 1 < n && value.at(i + 1).to_int() == 34 {
+        i = i + 2
+        continue
+      } else if c == 34 {
+        in_quotes = !in_quotes
+      } else if !in_quotes && c == 32 {
+        boundary = true
+      }
+    }
+    if boundary {
+      if i > seg_start {
+        let mut eq = seg_start
+        while eq < i && value.at(eq).to_int() != 61 {
+          eq = eq + 1
+        }
+        if eq < i {
+          let vs = eq + 1
+          // Quoted values need the unquote/escape path of the general parser.
+          if vs < i &&
+            (value.at(vs).to_int() == 34 || value.at(i - 1).to_int() == 34) {
+            return (None, None, true)
+          }
+          let m1 = match f1 {
+            Some(f) =>
+              if ctx_range_eq_ci(value, seg_start, eq, f) {
+                true
+              } else if slot1 >= 0 {
+                let ps = @core.canonical_field(
+                  @core.slice(value, seg_start, eq),
+                )
+                ps >= 0 && ps == slot1
+              } else {
+                false
+              }
+            None => false
+          }
+          let m2 = match f2 {
+            Some(f) =>
+              if ctx_range_eq_ci(value, seg_start, eq, f) {
+                true
+              } else if slot2 >= 0 {
+                let ps = @core.canonical_field(
+                  @core.slice(value, seg_start, eq),
+                )
+                ps >= 0 && ps == slot2
+              } else {
+                false
+              }
+            None => false
+          }
+          if m1 {
+            v1 = Some(@core.slice(value, vs, i))
+          }
+          if m2 {
+            v2 = Some(@core.slice(value, vs, i))
+          }
+        }
+      }
+      seg_start = i + 1
+      if i == n {
+        break
+      }
+    }
+    i = i + 1
+  }
+  (v1, v2, false)
 }
 
 ///|
@@ -9788,6 +9969,39 @@ fn parse_timeout_ms(t : String?) -> Int64 raise @io.IoError {
 }
 
 ///|
+/// Integer fast path for latency samples (5.1): the common shape is a plain
+/// millisecond count (`latency=123`), and decoding it to a String just to
+/// call parse_double allocated once per record on every aggregate pass. Up
+/// to 15 digits (< 2^53) accumulates exactly in a Double, so the value is
+/// bit-identical to parse_double for the same text; fractions, exponents and
+/// unit suffixes fall through to the general parser.
+fn parse_duration_int_bytes(raw : Bytes) -> Double? {
+  let n = raw.length()
+  if n == 0 || n > 15 {
+    return None
+  }
+  let neg = raw.at(0).to_int() == 45
+  let mut i = if neg { 1 } else { 0 }
+  if i >= n {
+    return None
+  }
+  let mut v : Double = 0.0
+  while i < n {
+    let c = raw.at(i).to_int()
+    if c < 48 || c > 57 {
+      return None
+    }
+    v = v * 10.0 + (c - 48).to_double()
+    i = i + 1
+  }
+  if neg {
+    Some(-v)
+  } else {
+    Some(v)
+  }
+}
+
+///|
 /// Parse a metric sample that may carry a trailing time unit — logfmt values
 /// like `latency=42ms` and JSON string attributes like `{"latency":"1.2s"}`
 /// are the production shapes, and a bare parse_double silently dropped every
@@ -11366,6 +11580,36 @@ fn bump_string(counts : @hashmap.HashMap[String, Int32], key : String) -> Unit {
 }
 
 ///|
+/// Increment the count for an Int64-keyed bucket (trend buckets are numeric
+/// epoch starts, so the per-record path avoids formatting a label + hashing
+/// a String; only the handful of present buckets are formatted on output).
+fn bump_i64(counts : @hashmap.HashMap[Int64, Int32], key : Int64) -> Unit {
+  match counts.get(key) {
+    Some(c) => counts.set(key, c + 1)
+    None => counts.set(key, 1)
+  }
+}
+
+///|
+/// Start of the UTC bucket containing `ts` for `trend` (5.1). Negative
+/// timestamps clamp to the epoch, matching `format_utc` (which treats them
+/// as 1970-01-01 00:00) so numeric bucketing and the printed labels agree.
+fn trend_bucket_start(ts : Int64, bucket : String) -> Int64 {
+  let width : Int64 = if bucket == "minute" {
+    60_000L
+  } else if bucket == "hour" {
+    3_600_000L
+  } else {
+    86_400_000L
+  }
+  if ts <= 0 {
+    (0 : Int64)
+  } else {
+    ts / width * width
+  }
+}
+
+///|
 /// Byte-wise lexicographic order; used to make same-count output stable.
 fn bytes_lex(a : Bytes, b : Bytes) -> Int32 {
   let n = if a.length() < b.length() { a.length() } else { b.length() }
@@ -11511,6 +11755,16 @@ fn cmd_aggregate(
     Some(s) => Some(@utf8.encode(s))
     None => None
   }
+  // Resolved once per pass: the KV fast path needs the canonical slot of each
+  // target on every record, and the targets never change mid-aggregation.
+  let field_slot : Int32 = match field {
+    Some(f) => @core.canonical_field(f)
+    None => -1
+  }
+  let quant_slot : Int32 = match qfield {
+    Some(f) => @core.canonical_field(f)
+    None => -1
+  }
   // Time scoping (5.1): aggregations are bounded like query/search (4.3) and
   // pushed down to segment min_ts/max_ts. `--since 0` is an explicit
   // full-history aggregation; --until alone ends the default window there.
@@ -11585,17 +11839,28 @@ fn cmd_aggregate(
         }
         if pass {
           // One value parse per record: the grouping field and the quantile
-          // field share the same flattened pairs (JSON flattening is the
-          // allocation-heavy part of every aggregate pass).
-          let pairs : Array[(Bytes, Bytes)] = if field is Some(_) ||
-            qfield is Some(_) {
-            ctx_value_fields(rec.value)
+          // field come from the same logfmt line. The in-place scan copies
+          // only the matching values; JSON/quoted shapes take the general
+          // flattener so both paths agree on what the field is.
+          let (field_val, quant_val) = if field is Some(_) || qfield is Some(_) {
+            let (fv, qv, fallback) = ctx_scan_kv_two(
+              rec.value,
+              field,
+              qfield,
+              field_slot,
+              quant_slot,
+            )
+            if fallback {
+              ctx_extract_two_fields(ctx_value_fields(rec.value), field, qfield)
+            } else {
+              (fv, qv)
+            }
           } else {
-            []
+            ((None : Bytes?), (None : Bytes?))
           }
           let bucket : Bytes = match field {
-            Some(f) =>
-              match ctx_extract_field(pairs, f) {
+            Some(_) =>
+              match field_val {
                 Some(v) => v
                 None => b"<missing>"
               }
@@ -11622,10 +11887,13 @@ fn cmd_aggregate(
               }
           }
           match qfield {
-            Some(qf) =>
-              match ctx_extract_field(pairs, qf) {
+            Some(_) =>
+              match quant_val {
                 Some(raw) => {
-                  let d_opt = parse_duration_ms(@utf8.decode_lossy(raw))
+                  let d_opt = match parse_duration_int_bytes(raw) {
+                    Some(d) => Some(d)
+                    None => parse_duration_ms(@utf8.decode_lossy(raw))
+                  }
                   match d_opt {
                     Some(d) =>
                       match qvals.get(bucket) {
@@ -13834,7 +14102,7 @@ fn cmd_trend(
     segs: 0,
   }
   run_read_snapshot(dir, log => {
-    let counts : @hashmap.HashMap[String, Int32] = @hashmap.HashMap::HashMap([])
+    let counts : @hashmap.HashMap[Int64, Int32] = @hashmap.HashMap::HashMap([])
     let mut abort_msg : String? = None
     let mut seen_recs : Int64 = 0
     for seg in log.segments {
@@ -13927,7 +14195,7 @@ fn cmd_trend(
         }
         if pass {
           seen_recs = seen_recs + 1
-          bump_string(counts, @core.format_utc(rec.timestamp, bucket))
+          bump_i64(counts, trend_bucket_start(rec.timestamp, bucket))
         }
       })
     }
@@ -13935,14 +14203,14 @@ fn cmd_trend(
       Some(m) => raise @io.IoError::Invalid(m)
       None => ()
     }
-    let labels : Array[String] = []
+    let keys : Array[Int64] = []
     for k in counts.keys() {
-      labels.push(k)
+      keys.push(k)
     }
-    labels.sort_by(fn(a, b) { if a < b { -1 } else if a > b { 1 } else { 0 } })
+    keys.sort_by(fn(a, b) { if a < b { -1 } else if a > b { 1 } else { 0 } })
     let mut max_count : Int32 = 0
-    for label in labels {
-      match counts.get(label) {
+    for k in keys {
+      match counts.get(k) {
         Some(c) => if c > max_count { max_count = c }
         None => ()
       }
@@ -13954,8 +14222,8 @@ fn cmd_trend(
         seen_recs.to_string() +
         ",\"buckets\":["
       let mut first = true
-      for label in labels {
-        match counts.get(label) {
+      for k in keys {
+        match counts.get(k) {
           Some(c) => {
             if !first {
               s = s + ","
@@ -13963,7 +14231,7 @@ fn cmd_trend(
             first = false
             s = s +
               "{\"label\":\"" +
-              json_escape_str(label) +
+              json_escape_str(@core.format_utc(k, bucket)) +
               "\",\"count\":" +
               c.to_string() +
               "}"
@@ -13971,11 +14239,11 @@ fn cmd_trend(
           None => ()
         }
       }
-      s = s + "],\"bucket_count\":" + labels.length().to_string() + "}"
+      s = s + "],\"bucket_count\":" + keys.length().to_string() + "}"
       println(s)
     } else {
-      for label in labels {
-        match counts.get(label) {
+      for k in keys {
+        match counts.get(k) {
           Some(c) => {
             let bars = if max_count > 0 { c * bar_width / max_count } else { 0 }
             let bar = StringBuilder()
@@ -13984,7 +14252,13 @@ fn cmd_trend(
               bar.write_string("█")
               i = i + 1
             }
-            println(label + "  " + bar.to_string() + " " + c.to_string())
+            println(
+              @core.format_utc(k, bucket) +
+              "  " +
+              bar.to_string() +
+              " " +
+              c.to_string(),
+            )
           }
           None => ()
         }
@@ -13993,7 +14267,7 @@ fn cmd_trend(
         "(max " +
         max_count.to_string() +
         ", " +
-        labels.length().to_string() +
+        keys.length().to_string() +
         " buckets)",
       )
     }
@@ -18930,6 +19204,12 @@ fn dispatch(args : Array[String]) -> Unit raise @io.IoError {
       while i < args.length() {
         let a = args[i]
         if a == "--bucket" && i + 1 < args.length() {
+          bucket = args[i + 1]
+          i = i + 1
+        } else if a == "--unit" && i + 1 < args.length() {
+          // The README documented `--unit` but only `--bucket` was wired;
+          // `trend --unit minute` failed with "unknown trend option". Accept
+          // both spellings, `--bucket` kept for existing scripts.
           bucket = args[i + 1]
           i = i + 1
         } else if a == "--match" && i + 1 < args.length() {
