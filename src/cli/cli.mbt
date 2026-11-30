@@ -2719,10 +2719,9 @@ fn cmd_stats(dir : String, json : Bool) -> Unit raise @io.IoError {
       )
       actual_disk.push(d)
       disk_total = disk_total + d
-      let in_cold = cold_dir.length() > 0 &&
-        @backend_native.file_exists(
-          cold_dir + "/" + @segment.segment_file_name(seg.base_offset),
-        )
+      let in_cold = @backend_native.is_symlink(
+        dir + "/" + @segment.segment_file_name(seg.base_offset),
+      )
       let tier = if in_cold {
         cold_segs = cold_segs + 1
         cold_bytes = cold_bytes + d
@@ -4175,7 +4174,18 @@ fn cmd_tier(
       let log = open_log(dir)
       let n = log.segment_count()
       let cut = n - 1 - warm_n
-      let to_move = if cut > 0 { cut } else { 0 }
+      // Count only segments still on the hot path: a repeated `tier` passes
+      // the same cut but the engine skips existing cold symlinks, so the old
+      // dry-run over-reported work that would not happen.
+      let mut to_move = 0
+      let mut i = 0
+      while i < n && i < cut {
+        let name = @segment.segment_file_name(log.segments[i].base_offset)
+        if !@backend_native.is_symlink(dir + "/" + name) {
+          to_move = to_move + 1
+        }
+        i = i + 1
+      }
       close_log(log)
       if json {
         println(

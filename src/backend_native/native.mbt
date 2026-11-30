@@ -1814,6 +1814,34 @@ pub fn read_blocking(fd : Int32, max : Int32) -> Bytes {
 }
 
 ///|
+/// Stable per-source namespace inside a shared cold directory. Two logs both
+/// start at `0000000000000000.log`; placing both at the cold root made the
+/// second tier overwrite the first copy, so the first directory's symlink
+/// silently served the second log's records. The FNV-1a 64 of the source path
+/// keeps each directory's cold files separate while still allowing one bucket
+/// / mount to hold many stores.
+fn cold_source_namespace(dir : String) -> String {
+  let bytes = @utf8.encode(dir)
+  let mut h : UInt64 = 14695981039346656037
+  let mut i = 0
+  while i < bytes.length() {
+    h = (h ^ bytes.at(i).to_uint64()) * 1099511628211
+    i = i + 1
+  }
+  let hex_digits : Array[String] = [
+    "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f",
+  ]
+  let sb = StringBuilder()
+  let mut shift = 60
+  while shift >= 0 {
+    let nib = ((h >> shift) & (15 : UInt64)).to_int()
+    sb.write_string(hex_digits[nib])
+    shift = shift - 4
+  }
+  "moonlog-" + sb.to_string()
+}
+
+///|
 /// Tier a log directory into hot/warm/cold storage: rolled segments are
 /// compressed in place (warm), and segments older than the last
 /// `warm_segments` rolled ones are copied into `cold_dir` with the main path
@@ -1847,6 +1875,12 @@ pub fn tier_log_dir(
     raise @io.IoError::Invalid("cold-dir must be an absolute path: " + cold_dir)
   }
   ignore(ensure_dir(cold_dir))
+  // Namespace this source inside the shared cold root (3.6 fifth round): a
+  // bucket/mount can hold many stores, and flat <base>.log names collided at
+  // offset 0, making one directory's symlink serve another directory's data.
+  let ns_dir = cold_dir + "/" + cold_source_namespace(dir)
+  ignore(ensure_dir(ns_dir))
+  ignore(fsync_dir(cold_dir) catch { _ => () })
   let log = open_log_dir(dir, roll_size)
   let n = log.segment_count()
   ignore(compress_rolled_segments(dir, log))
@@ -1859,9 +1893,9 @@ pub fn tier_log_dir(
       let name = @segment.segment_file_name(base)
       let main_path = dir + "/" + name
       if !is_symlink(main_path) {
-        let cold_path = cold_dir + "/" + name
+        let cold_path = ns_dir + "/" + name
         write_file(cold_path, read_file(main_path))
-        ignore(fsync_dir(cold_dir) catch { _ => () })
+        ignore(fsync_dir(ns_dir) catch { _ => () })
         let tmp_link = dir + "/" + name + ".tmplink"
         if symlink(cold_path, tmp_link) {
           let rc = moonlog_rename(

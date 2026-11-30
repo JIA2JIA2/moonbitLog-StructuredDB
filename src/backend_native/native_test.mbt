@@ -2091,8 +2091,17 @@ test "tier moves cold segments behind symlinks and reads still work" {
   assert_eq(moved, segment_count - 1)
   let first_name = @segment.segment_file_name((0 : UInt64))
   assert_true(@backend_native.is_symlink(dir + "/" + first_name))
-  assert_true(!@backend_native.is_symlink(cold + "/" + first_name))
-  assert_true(@backend_native.file_exists(cold + "/" + first_name))
+  // Each source gets its own namespace inside the shared cold root, so two
+  // stores that both start at 0.log cannot overwrite each other.
+  let mut cold_copy = ""
+  for sub in @backend_native.list_dir(cold) {
+    let candidate = cold + "/" + sub + "/" + first_name
+    if @backend_native.file_exists(candidate) {
+      cold_copy = candidate
+    }
+  }
+  assert_true(cold_copy.length() > 0)
+  assert_true(!@backend_native.is_symlink(cold_copy))
   // Cold segments stay readable through the links.
   let rlog = @backend_native.open_log_dir(dir, (60 : Int64)) catch {
     _ => panic()
@@ -2113,12 +2122,89 @@ test "tier moves cold segments behind symlinks and reads still work" {
       seg.writer.close()
     }),
   )
-  assert_true(!@backend_native.file_exists(cold + "/" + first_name))
+  assert_true(!@backend_native.file_exists(cold_copy))
   for seg in rlog.segments {
     seg.writer.close()
   }
   clean_dir(dir)
   clean_dir(cold)
+}
+
+///|
+test "two stores shared one cold dir keep separate data (3.6)" {
+  let a = "/tmp/moonlog_tier_shared_a"
+  let b = "/tmp/moonlog_tier_shared_b"
+  let cold = "/tmp/moonlog_tier_shared_cold"
+  for d in [a, b, cold] {
+    ignore(@backend_native.ensure_dir(d))
+    clean_dir(d)
+  }
+  let la = @backend_native.open_log_dir(a, (60 : Int64)) catch { _ => panic() }
+  let lb = @backend_native.open_log_dir(b, (60 : Int64)) catch { _ => panic() }
+  for i = 0; i < 8; i = i + 1 {
+    let v = "A-" + i.to_string()
+    ignore(
+      la.append(b"k", @utf8.encode(v), i.to_int64()) catch {
+        _ => panic()
+      },
+    )
+    let w = "B-" + i.to_string()
+    ignore(
+      lb.append(b"k", @utf8.encode(w), i.to_int64()) catch {
+        _ => panic()
+      },
+    )
+  }
+  @backend_native.flush_meta(a, la) catch {
+    _ => panic()
+  }
+  @backend_native.flush_meta(b, lb) catch {
+    _ => panic()
+  }
+  for seg in la.segments {
+    seg.writer.close()
+  }
+  for seg in lb.segments {
+    seg.writer.close()
+  }
+  // Both stores start at 0000000000000000.log. The second tier used to
+  // overwrite the first cold copy, so store A's symlink served B's records.
+  ignore(
+    @backend_native.tier_log_dir(a, cold, (60 : Int64), 0) catch {
+      _ => panic()
+    },
+  )
+  ignore(
+    @backend_native.tier_log_dir(b, cold, (60 : Int64), 0) catch {
+      _ => panic()
+    },
+  )
+  let namespaces = @backend_native.list_dir(cold) catch { _ => [] }
+  assert_eq(namespaces.length(), 2)
+  let ra = @backend_native.open_log_dir(a, (60 : Int64)) catch { _ => panic() }
+  let rb = @backend_native.open_log_dir(b, (60 : Int64)) catch { _ => panic() }
+  assert_eq(ra.count(), 8)
+  assert_eq(rb.count(), 8)
+  let ra_recs = ra.scan() catch { _ => panic() }
+  let rb_recs = rb.scan() catch { _ => panic() }
+  assert_eq(ra_recs[0].value, b"A-0")
+  assert_eq(rb_recs[0].value, b"B-0")
+  // Both are already cold: a second pass moves nothing.
+  assert_eq(
+    @backend_native.tier_log_dir(a, cold, (60 : Int64), 0) catch {
+      _ => panic()
+    },
+    0,
+  )
+  for seg in ra.segments {
+    seg.writer.close()
+  }
+  for seg in rb.segments {
+    seg.writer.close()
+  }
+  for d in [a, b, cold] {
+    clean_dir(d)
+  }
 }
 
 ///|
