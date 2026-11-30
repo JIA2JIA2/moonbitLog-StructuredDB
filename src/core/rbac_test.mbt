@@ -98,3 +98,39 @@ test "rbac scope restricts data access by key prefix (6.1)" {
     None => panic()
   }
 }
+
+///|
+test "empty scope is invalid and prefixes need a boundary (6.1)" {
+  // `scope=` used to be ignored -> unrestricted role (and no whole-index
+  // denial). The rule is now invalid rather than silently open.
+  match @core.parse_rbac_line(b"role=r token=t allow=* scope=") {
+    Some(_) => panic()
+    None => ()
+  }
+  // A bare prefix does not swallow adjacent tenants...
+  let role = @core.parse_rbac_line(b"role=r token=t allow=* scope=proj-a")
+  match role {
+    Some(r) => {
+      assert_true(@core.rbac_scope_allows(r, b"proj-a"))
+      assert_true(@core.rbac_scope_allows(r, b"proj-a/item"))
+      assert_true(@core.rbac_scope_allows(r, b"proj-a:item"))
+      assert_false(@core.rbac_scope_allows(r, b"proj-ab/secret"))
+      assert_false(@core.rbac_scope_allows(r, b"proj-a-public"))
+    }
+    None => panic()
+  }
+  // ...while an explicit separator keeps plain prefix semantics.
+  let slash = @core.parse_rbac_line(b"role=r token=t allow=* scope=proj-a/")
+  match slash {
+    Some(r) => {
+      assert_true(@core.rbac_scope_allows(r, b"proj-a/item"))
+      assert_false(@core.rbac_scope_allows(r, b"proj-ab/secret"))
+    }
+    None => panic()
+  }
+  // Empty token rules are invalid as well.
+  match @core.parse_rbac_line(b"role=r token= allow=*") {
+    Some(_) => panic()
+    None => ()
+  }
+}

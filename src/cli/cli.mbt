@@ -323,7 +323,12 @@
 ///            | remove <name> | check <command>
 ///                                    manage RBAC roles; once an RBAC file
 ///                                    exists every command needs a
-///                                    MOONLOG_TOKEN role that allows it
+///                                    MOONLOG_TOKEN role that allows it.
+///                                    scope prefixes need a boundary (bare
+///                                    proj-a does not match proj-ab/...);
+///                                    empty token/scope, whitespace or
+///                                    newlines in a field, and duplicate
+///                                    names/tokens are refused at add/init
 ///   backup <dir> <dst> [--json]      copy a snapshot into dst (incremental
 ///                                    when dst already holds an earlier backup)
 ///   restore <src> <dst> [--json]     materialize a backup into dst (rejects
@@ -15972,12 +15977,16 @@ fn active_scope(dir : String) -> Bytes? {
 }
 
 ///|
-/// Whether `key` falls inside the data scope (None = whole index).
+/// Whether `key` falls inside the data scope (None = whole index). Prefixes
+/// need a boundary (6.1): a bare `proj-a` must not match `proj-ab/secret` or
+/// `proj-a-public`. A prefix ending in `/`, `:`, `-`, `_` or `.` is an
+/// explicit separator, so plain startswith applies; otherwise the next key
+/// byte must be `/` or `:`. Mirrors `rbac_scope_allows` in core.
 fn scope_allows_key(scope : Bytes?, key : Bytes) -> Bool {
   match scope {
     None => true
     Some(prefix) => {
-      if key.length() < prefix.length() {
+      if prefix.length() == 0 || key.length() < prefix.length() {
         return false
       }
       let mut i = 0
@@ -15987,7 +15996,15 @@ fn scope_allows_key(scope : Bytes?, key : Bytes) -> Bool {
         }
         i = i + 1
       }
-      true
+      if key.length() == prefix.length() {
+        return true
+      }
+      let last = prefix.at(prefix.length() - 1).to_int()
+      if last == 47 || last == 58 || last == 45 || last == 95 || last == 46 {
+        return true
+      }
+      let next = key.at(prefix.length()).to_int()
+      next == 47 || next == 58
     }
   }
 }
@@ -17749,6 +17766,19 @@ fn allow_text(allow : Array[Bytes]) -> String {
 }
 
 ///|
+/// One RBAC field must be a single word: the rule file is space-separated, so
+/// an embedded space truncates the value and a newline injects a whole forged
+/// role line. An empty token is refused too — a credential-less role can
+/// never be claimed, and `scope=` used to silently become unrestricted.
+fn rbac_field_clean(v : String) -> Bool {
+  let b = @utf8.encode(v)
+  !(@core.bytes_contains(b, b" ") ||
+  @core.bytes_contains(b, b"\t") ||
+  @core.bytes_contains(b, b"\n") ||
+  @core.bytes_contains(b, b"\r"))
+}
+
+///|
 /// Manage the directory's RBAC rules. `init <token>` bootstraps an admin role;
 /// `add <name> <token> <allow>` appends a role (allow is a comma list or `*`);
 /// `list` prints roles with masked tokens; `remove <name>` deletes one;
@@ -17765,6 +17795,11 @@ fn cmd_rbac(
       raise @io.IoError::Invalid("usage: rbac <dir> init <token>")
     }
     let token = args[start]
+    if token.length() == 0 || !rbac_field_clean(token) {
+      raise @io.IoError::Invalid(
+        "token must be a single non-empty value without whitespace",
+      )
+    }
     let path = dir + "/RBAC"
     if @backend_native.file_exists(path) {
       raise @io.IoError::Invalid("RBAC already initialized: " + path)
@@ -17783,13 +17818,48 @@ fn cmd_rbac(
     let name = args[start]
     let token = args[start + 1]
     let allow = args[start + 2]
+    if name.length() == 0 || !rbac_field_clean(name) {
+      raise @io.IoError::Invalid("role name must be a single non-empty word")
+    }
+    if token.length() == 0 || !rbac_field_clean(token) {
+      raise @io.IoError::Invalid(
+        "token must be a single non-empty value without whitespace",
+      )
+    }
+    if allow.length() == 0 || !rbac_field_clean(allow) {
+      raise @io.IoError::Invalid(
+        "allow list must be a comma list without whitespace",
+      )
+    }
     // Optional data scope (6.1): restricts the role to keys with that prefix;
-    // 6.2 also uses it to bind per-tenant retain-days overrides.
+    // 6.2 also uses it to bind per-tenant retain-days overrides. An empty
+    // prefix used to parse as "unrestricted" (and bypass the whole-index
+    // denial); only an omitted scope/`scope=*` may be unrestricted.
     let scope_line = if args.length() > start + 3 &&
       args[start + 3].has_prefix("scope=") {
+      let sv = args[start + 3].substring(start=6, end=args[start + 3].length())
+      if sv.length() == 0 {
+        raise @io.IoError::Invalid(
+          "scope prefix must not be empty (omit scope for the whole index, or use scope=*)",
+        )
+      }
+      if sv != "*" && !rbac_field_clean(sv) {
+        raise @io.IoError::Invalid("scope prefix must not contain whitespace")
+      }
       " " + args[start + 3]
     } else {
       ""
+    }
+    let rules = load_rbac_rules(dir)
+    for r in rules {
+      if r.name == @utf8.encode(name) {
+        raise @io.IoError::Invalid("role already exists: " + name)
+      }
+      if r.token == @utf8.encode(token) {
+        raise @io.IoError::Invalid(
+          "token is already assigned to role " + bytes_to_string(r.name),
+        )
+      }
     }
     let path = dir + "/RBAC"
     let existing = @backend_native.read_file(path)

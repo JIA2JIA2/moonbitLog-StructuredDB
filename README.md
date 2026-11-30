@@ -64,7 +64,7 @@
 
 ### 运维与治理（6.x）
 
-- **RBAC 与多租户**：`<dir>/RBAC`（`role`/`token`/`allow`/`scope`）控制命令级与数据级访问；scope 覆盖写、单键读、范围查询与分析过滤，整库/维护操作要求 unscoped；HTTP 按 Bearer scope 逐 key 预检（越权 403）。无 RBAC 文件时保持开放。
+- **RBAC 与多租户**：`<dir>/RBAC`（`role`/`token`/`allow`/`scope`）控制命令级与数据级访问；scope 覆盖写、单键读、范围查询与分析过滤，整库/维护操作要求 unscoped；HTTP 按 Bearer scope 逐 key 预检（越权 403）。scope 前缀带边界：裸 `proj-a` 不会匹配 `proj-ab/...` 或 `proj-a-public`（显式 `/`、`:`、`-`、`_`、`.` 结尾保留原前缀语义）；空 token、空 scope、含空白/换行的 `name`/`token`/`allow`/`scope` 以及重复角色名/token 都会被拒绝，配置失误不会变成全库权限。无 RBAC 文件时保持开放。
 - **配额**：`<dir>/QUOTA` 四维（write-bytes/storage-bytes/query-concurrent/retain-days），租户=RBAC 角色，写入量滚动窗口持久化不因重启重置，超限显式拒绝或 429。
 - **操作审计**：`AUDIT` JSONL 留痕（ts/actor/action/decision/target）四类命令执行前记录，越权/配额拒绝记 deny；`audit` 支持查询、`--verify`、`--rotate`；每行 `prev` CRC32 链式完整性，删行/改行可被抓出；达到阈值自动轮转。
 - **自监控**：`selfmon` 独立巡检磁盘水位、写入积压、采集延迟、采集停滞、查询失败率，输出 `STATUS=ok|warn|crit`、`--exit-code 0|1|2`、`--json` 全字段；阈值可用 `SELFMON/thresholds` 持久化。
