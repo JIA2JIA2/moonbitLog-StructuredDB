@@ -11017,6 +11017,15 @@ fn cmd_context(
       }
     None => 3
   }
+  // A negative side would silently change the shape (the before ring never
+  // grows, the after loop exits before the first neighbour) instead of the
+  // requested N; refuse it like every other count option.
+  if b < 0 {
+    raise @io.IoError::Invalid("before must be >= 0: " + b.to_string())
+  }
+  if a < 0 {
+    raise @io.IoError::Invalid("after must be >= 0: " + a.to_string())
+  }
   // 4.6 query protection covers context too: the anchor scan reads from the
   // start of the log up to the anchor, so it takes the same concurrency slot,
   // tenant quota, timeout and scan budget as every other reader. The scan
@@ -11041,7 +11050,10 @@ fn cmd_context(
     // context would leak a cross-project record (and its neighbours).
     match log.get(target) {
       Some(anchor) => require_scope(dir, "context", anchor.key)
-      None => ()
+      None =>
+        raise @io.IoError::Invalid(
+          "offset has no record (expired or compacted): " + offset,
+        )
     }
     // Correlation predicates (4.4): explicit values, or `auto` extracted from
     // the anchor record (KV or JSON, with field-name normalization).
@@ -11065,8 +11077,25 @@ fn cmd_context(
       Some(t) =>
         if t == "auto" {
           match anchor_value {
-            Some(v) => ctx_field_value(v, [b"trace_id", b"trace"])
-            None => None
+            Some(v) =>
+              match ctx_field_value(v, [b"trace_id", b"trace"]) {
+                Some(x) =>
+                  if x.length() == 0 {
+                    raise @io.IoError::Invalid(
+                      "anchor has an empty trace_id; pass --trace-id <id>",
+                    )
+                  } else {
+                    Some(x)
+                  }
+                None =>
+                  raise @io.IoError::Invalid(
+                    "anchor has no trace_id for --trace-id auto; pass an explicit id or omit auto",
+                  )
+              }
+            None =>
+              raise @io.IoError::Invalid(
+                "anchor record unavailable for --trace-id auto",
+              )
           }
         } else {
           Some(@utf8.encode(t))
@@ -11077,8 +11106,25 @@ fn cmd_context(
       Some(t) =>
         if t == "auto" {
           match anchor_value {
-            Some(v) => ctx_field_value(v, [b"thread_id", b"thread"])
-            None => None
+            Some(v) =>
+              match ctx_field_value(v, [b"thread_id", b"thread"]) {
+                Some(x) =>
+                  if x.length() == 0 {
+                    raise @io.IoError::Invalid(
+                      "anchor has an empty thread_id; pass --thread-id <id>",
+                    )
+                  } else {
+                    Some(x)
+                  }
+                None =>
+                  raise @io.IoError::Invalid(
+                    "anchor has no thread_id for --thread-id auto; pass an explicit id or omit auto",
+                  )
+              }
+            None =>
+              raise @io.IoError::Invalid(
+                "anchor record unavailable for --thread-id auto",
+              )
           }
         } else {
           Some(@utf8.encode(t))

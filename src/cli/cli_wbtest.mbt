@@ -1043,6 +1043,59 @@ test "until-only degrades to a window ending at until (4.3)" {
 }
 
 ///|
+test "context rejects negative sides and missing auto correlation (4.4)" {
+  let dir = "/tmp/moonlog-wbtest-context"
+  remove_tree(dir)
+  ignore(@backend_native.ensure_dir(dir))
+  let log = @backend_native.open_log_dir(dir, (1_000_000 : Int64))
+  ignore(log.append(b"k", b"message=no-trace", 1L))
+  @backend_native.flush_meta(dir, log)
+  for s in log.segments {
+    s.writer.close()
+  }
+  let mut neg = false
+  ignore(
+    cmd_context(dir, "0", Some("-1"), None, None, None, None, false, true, None),
+  ) catch {
+    e =>
+      match e {
+        @io.IoError::Invalid(msg) => {
+          neg = true
+          assert_true(msg.contains("before"))
+        }
+        _ => ()
+      }
+  }
+  assert_true(neg)
+  let mut auto = false
+  ignore(
+    cmd_context(
+      dir,
+      "0",
+      None,
+      None,
+      Some("auto"),
+      None,
+      None,
+      false,
+      true,
+      None,
+    ),
+  ) catch {
+    e =>
+      match e {
+        @io.IoError::Invalid(msg) => {
+          auto = true
+          assert_true(msg.contains("trace_id"))
+        }
+        _ => ()
+      }
+  }
+  assert_true(auto)
+  remove_tree(dir)
+}
+
+///|
 fn test_ingest_options() -> IngestOptions {
   {
     format: "lines",
