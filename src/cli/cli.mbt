@@ -51,10 +51,12 @@
 ///                                    repeats on an interval and only warns
 ///                                    while the source is down); a promoted
 ///                                    replica rejects forward sync so outage
-///                                    writes are never trimmed, and a sync
-///                                    that would trim data the replica holds
-///                                    beyond the source is refused unless
-///                                    --allow-trim confirms the source wins
+///                                    writes are never trimmed; a sync that
+///                                    would trim data the replica holds
+///                                    beyond the source, or overwrite a diverged
+///                                    common prefix (same offsets, different
+///                                    records), is refused unless --allow-trim
+///                                    confirms the source wins
 ///   ha-failover <primary> <replica> [--active <link>] [--json]
 ///              [--force] [--other-replicas <csv>]
 ///                                    promote the replica (role=primary),
@@ -79,8 +81,12 @@
 ///                                    are discarded by the switch
 ///   ha-watch <primary> <replica> --active <link>
 ///            [--interval ms] [--fail-threshold N] [--json] [--once]
-///                                    promote automatically after N failed
-///                                    probes; exits after a promotion
+///            [--no-rebalance]
+///                                    promote automatically after N failed or
+///                                    unreadable probes; by default keep
+///                                    watching and run ha-rebalance when the
+///                                    old primary returns (--no-rebalance
+///                                    exits right after promotion)
 ///   tier-policy <dir> [--cold-dir <abs>] [--warm N] [--json]
 ///                                    show or persist the directory-level
 ///                                    tiering policy: maintain/serve then move
@@ -5557,13 +5563,100 @@ fn save_ha_state(
 }
 
 ///|
+/// Liveness probe stronger than `file_exists`: a directory that disappeared is
+/// down, and a directory whose MANIFEST exists but cannot be decoded (torn or
+/// corrupt) or whose newest segment file is missing is not a usable node
+/// either. Guards failover away from a mounted-but-broken primary and refuses
+/// to promote a broken replica.
+fn ha_probe(dir : String) -> Bool {
+  if !@backend_native.file_exists(dir) {
+    return false
+  }
+  let mpath = dir + "/" + @backend_native.MANIFEST_NAME
+  if !@backend_native.file_exists(mpath) {
+    return true
+  }
+  let decoded : @log.Manifest? = Some(
+    @log.decode_manifest(@backend_native.read_file(mpath)),
+  ) catch {
+    _ => None
+  }
+  match decoded {
+    None => false
+    Some(m) =>
+      if m.segment_bases.length() == 0 {
+        true
+      } else {
+        let last = m.segment_bases[m.segment_bases.length() - 1]
+        @backend_native.file_exists(
+          dir + "/" + @segment.segment_file_name(last),
+        )
+      }
+  }
+}
+
+///|
+/// FNV-1a 64 over one record's identity (offset/timestamp/kind/key/value).
+/// Prefix digests let replication compare overlapping history without
+/// materializing records: equal digests mean the common prefix is identical.
+const HA_FNV_BASE : UInt64 = 14695981039346656037
+
+///|
+const HA_FNV_PRIME : UInt64 = 1099511628211
+
+///|
+fn ha_mix(h : UInt64, v : UInt64) -> UInt64 {
+  (h ^ v) * HA_FNV_PRIME
+}
+
+///|
+fn ha_prefix_digest(dir : String, upto : UInt64) -> UInt64 raise @io.IoError {
+  run_locked(dir, false, () => {
+    let log = open_log_sync(dir, (0 : Int64), @log.SyncPolicy::Never)
+    let mut h = HA_FNV_BASE
+    log.for_each((0 : UInt64), upto, rec => {
+      h = ha_mix(h, rec.offset)
+      h = ha_mix(h, rec.timestamp.reinterpret_as_uint64())
+      h = ha_mix(h, if rec.is_delete() { (1 : UInt64) } else { (0 : UInt64) })
+      h = ha_mix(h, @core.fnv1a_hash(rec.key).to_uint64())
+      h = ha_mix(h, rec.value.length().to_uint64())
+      h = ha_mix(h, @core.fnv1a_hash(rec.value).to_uint64())
+    })
+    close_log(log)
+    h
+  })
+}
+
+///|
+/// Whether two directories differ inside their common offset prefix. `None`
+/// means either side is unreachable (the caller cannot judge). Offsets alone
+/// cannot tell: an old primary and a promoted replica can both hold three
+/// records while offset 2 differs (c vs d), which is exactly the split-brain
+/// shape a forward sync must not silently overwrite.
+fn ha_prefix_diverged(a : String, b : String) -> Bool? {
+  let oa = run_locked_snapshot_offset(a)
+  let ob = run_locked_snapshot_offset(b)
+  if oa < 0 || ob < 0 {
+    return None
+  }
+  let common = if oa < ob { oa } else { ob }
+  if common <= 0 {
+    return Some(false)
+  }
+  let ha = ha_prefix_digest(a, common.to_uint64()) catch { _ => return None }
+  let hb = ha_prefix_digest(b, common.to_uint64()) catch { _ => return None }
+  Some(ha != hb)
+}
+
+///|
 fn replicate_pass(
   src : String,
   dst : String,
   allow_trim~ : Bool = false,
+  verify_content~ : Bool = true,
 ) -> Int32 raise @io.IoError {
-  if !@backend_native.file_exists(src) {
-    raise @io.IoError::Invalid("source unavailable: " + src)
+  if !@backend_native.file_exists(src) || !ha_probe(src) {
+    raise @io.IoError::Invalid("source unavailable or unreadable: " + src)
   }
   // HA safety (3.5): a target promoted by ha-failover must never be trimmed by
   // a stale forward sync after the old primary returns — that would delete
@@ -5606,6 +5699,33 @@ fn replicate_pass(
       "--allow-trim to confirm the source wins",
     )
   }
+  // 3.5 fifth round: equal offsets do not prove equal history (c vs d at the
+  // same offset after an outage switch). Compare the common prefix before the
+  // mirror overwrites it. One-shot syncs and the first pass after a failed
+  // follow check this; steady-state follow polls skip the O(n) scan.
+  if !allow_trim && verify_content && src_off >= 0 && dst_off >= 0 {
+    let common = if src_off < dst_off { src_off } else { dst_off }
+    if common > 0 {
+      let diverged = match ha_prefix_diverged(src, dst) {
+        Some(d) => d
+        None => false
+      }
+      if diverged {
+        raise @io.IoError::Invalid(
+          "replicate source " +
+          src +
+          " and target " +
+          dst +
+          " diverge inside their common " +
+          common.to_string() +
+          " record(s): the same offsets carry different content (writes made " +
+          "on both sides during an outage?). A forward sync would overwrite " +
+          "them — run ha-failover/ha-rebalance, or pass --allow-trim to " +
+          "confirm the source wins",
+        )
+      }
+    }
+  }
   run_locked(src, true, () => {
     let log = open_log(src)
     log.flush()
@@ -5644,8 +5764,8 @@ fn cmd_ha_failover(
   json : Bool,
   force : Bool,
 ) -> Unit raise @io.IoError {
-  if !@backend_native.file_exists(replica) {
-    raise @io.IoError::Invalid("replica not found: " + replica)
+  if !@backend_native.file_exists(replica) || !ha_probe(replica) {
+    raise @io.IoError::Invalid("replica unavailable or unreadable: " + replica)
   }
   let (r_role, _, _) = load_ha_state(replica)
   if !force && r_role is Some(r) && r == "primary" {
@@ -5653,7 +5773,9 @@ fn cmd_ha_failover(
       "refusing to fail over: " + replica + " is already primary",
     )
   }
-  if !force && @backend_native.file_exists(primary) {
+  let primary_present = @backend_native.file_exists(primary)
+  let primary_reachable = ha_probe(primary)
+  if !force && primary_reachable {
     raise @io.IoError::Invalid(
       "refusing to fail over: primary still reachable (" +
       primary +
@@ -5661,9 +5783,15 @@ fn cmd_ha_failover(
     )
   }
   save_ha_state(replica, "primary", primary)
-  let primary_reachable = @backend_native.file_exists(primary)
-  if primary_reachable {
-    save_ha_state(primary, "standby", replica)
+  if primary_present {
+    if primary_reachable {
+      save_ha_state(primary, "standby", replica)
+    } else {
+      // The directory is mounted but unusable (torn MANIFEST/missing active
+      // segment). Best effort: a read-only mount must not abort a failover
+      // that just decided this node is unhealthy.
+      ignore(save_ha_state(primary, "standby", replica) catch { _ => () })
+    }
   }
   // RPO visibility at the switch (3.5 fourth round): the promotion is the
   // moment the divergence window becomes permanent until a rebalance, so the
@@ -5699,11 +5827,11 @@ fn cmd_ha_failover(
     if other == replica {
       continue
     }
-    if !@backend_native.file_exists(other) {
+    if !ha_probe(other) {
       others.push("\"" + json_escape_str(other) + "\":\"unreachable\"")
       continue
     }
-    save_ha_state(other, "standby", replica)
+    ignore(save_ha_state(other, "standby", replica) catch { _ => () })
     let lag = ha_lag(replica, other)
     others.push(
       "\"" + json_escape_str(other) + "\":{\"lag\":" + lag.to_string() + "}",
@@ -5807,13 +5935,25 @@ fn run_locked_snapshot_offset(dir : String) -> Int64 {
 /// failover is allowed to lose (the async replication window).
 fn cmd_ha_status(primary : String, replica : String?, json : Bool) -> Unit {
   let p_exists = @backend_native.file_exists(primary)
+  let p_readable = ha_probe(primary)
   let (p_role, p_at, p_from) = load_ha_state(primary)
   let pname = match p_role {
     Some(r) => r
-    None => if p_exists { "primary" } else { "down" }
+    None =>
+      if p_readable {
+        "primary"
+      } else if p_exists {
+        "unreachable"
+      } else {
+        "down"
+      }
   }
   let r_exists = match replica {
     Some(r) => @backend_native.file_exists(r)
+    None => false
+  }
+  let r_readable = match replica {
+    Some(r) => ha_probe(r)
     None => false
   }
   let (r_role, r_at, r_from) = match replica {
@@ -5822,11 +5962,18 @@ fn cmd_ha_status(primary : String, replica : String?, json : Bool) -> Unit {
   }
   let rname = match r_role {
     Some(r) => r
-    None => if r_exists { "replica" } else { "down" }
+    None =>
+      if r_readable {
+        "replica"
+      } else if r_exists {
+        "unreachable"
+      } else {
+        "down"
+      }
   }
   let lag = match replica {
     Some(r) =>
-      if p_exists && r_exists {
+      if p_readable && r_readable {
         ha_lag(primary, r)
       } else {
         (-1 : Int64)
@@ -5840,6 +5987,8 @@ fn cmd_ha_status(primary : String, replica : String?, json : Bool) -> Unit {
       json_escape_str(primary) +
       "\",\"exists\":" +
       (if p_exists { "true" } else { "false" }) +
+      ",\"readable\":" +
+      (if p_readable { "true" } else { "false" }) +
       ",\"role\":\"" +
       json_escape_str(pname) +
       "\",\"switched_at\":" +
@@ -5856,6 +6005,8 @@ fn cmd_ha_status(primary : String, replica : String?, json : Bool) -> Unit {
           json_escape_str(r) +
           "\",\"exists\":" +
           (if r_exists { "true" } else { "false" }) +
+          ",\"readable\":" +
+          (if r_readable { "true" } else { "false" }) +
           ",\"role\":\"" +
           json_escape_str(rname) +
           "\",\"switched_at\":" +
@@ -5879,7 +6030,9 @@ fn cmd_ha_status(primary : String, replica : String?, json : Bool) -> Unit {
       " role=" +
       pname +
       " exists=" +
-      (if p_exists { "yes" } else { "no" }),
+      (if p_exists { "yes" } else { "no" }) +
+      " readable=" +
+      (if p_readable { "yes" } else { "no" }),
     )
     match replica {
       Some(r) => {
@@ -5889,12 +6042,14 @@ fn cmd_ha_status(primary : String, replica : String?, json : Bool) -> Unit {
           " role=" +
           rname +
           " exists=" +
-          (if r_exists { "yes" } else { "no" }),
+          (if r_exists { "yes" } else { "no" }) +
+          " readable=" +
+          (if r_readable { "yes" } else { "no" }),
         )
         if lag >= 0 {
           println("lag " + lag.to_string() + " record(s) behind the primary")
         } else {
-          println("lag unknown (both sides must exist)")
+          println("lag unknown (both sides must be readable)")
         }
       }
       None => ()
@@ -5915,14 +6070,27 @@ fn cmd_ha_rebalance(
   new_primary : String,
   json : Bool,
 ) -> Unit raise @io.IoError {
-  if !@backend_native.file_exists(new_primary) {
-    raise @io.IoError::Invalid("new primary not found: " + new_primary)
+  if !@backend_native.file_exists(new_primary) || !ha_probe(new_primary) {
+    raise @io.IoError::Invalid(
+      "new primary unavailable or unreadable: " + new_primary,
+    )
   }
   // Mark the old directory as a standby first so replicate_pass accepts it as
   // a target even if it carried a stale primary marker.
   save_ha_state(old_primary, "standby", new_primary)
   let old_off = run_locked_snapshot_offset(old_primary)
   let new_off = run_locked_snapshot_offset(new_primary)
+  // Equal offsets are not equal history: the old primary and the promoted
+  // replica can both hold 3 records while offset 2 is c vs d. Report that
+  // overlap divergence before the mirror overwrites it (3.5 fifth round).
+  let content_diverged = if old_off >= 0 && new_off >= 0 {
+    match ha_prefix_diverged(old_primary, new_primary) {
+      Some(d) => d
+      None => false
+    }
+  } else {
+    false
+  }
   let n = replicate_pass(new_primary, old_primary, allow_trim=true)
   let discarded : Int64 = if old_off >= 0 && new_off >= 0 && old_off > new_off {
     old_off - new_off
@@ -5939,6 +6107,8 @@ fn cmd_ha_rebalance(
       n.to_string() +
       ",\"discarded\":" +
       discarded.to_string() +
+      ",\"content_diverged\":" +
+      (if content_diverged { "true" } else { "false" }) +
       "}",
     )
   } else {
@@ -5959,15 +6129,26 @@ fn cmd_ha_rebalance(
         "it was down; the new primary wins)",
       )
     }
+    if content_diverged {
+      println(
+        "overlapping records differed; the new primary overwrote the old " +
+        "directory's version at the same offsets",
+      )
+    }
     println("old primary is now a standby; new primary remains authoritative")
   }
 }
 
 ///|
-/// Watch the primary and promote the replica when the primary directory has
-/// been unreachable for `fail_threshold` consecutive probes. Intended to run
-/// under a supervisor; exits after a promotion so a restart cannot silently
-/// re-promote.
+/// Watch the primary and promote the replica when the node has been
+/// unreachable (or unreadable) for `fail_threshold` consecutive probes.
+/// Rebalance-on-return is enabled by default: the watcher then keeps
+/// supervising the old primary's return and runs `ha-rebalance` once it has
+/// been healthy for the same threshold, so recovery is automatic after a node
+/// outage. A watcher restarted after a completed promotion joins the return
+/// phase instead of trying to promote an already-primary replica again.
+/// `--no-rebalance` keeps the old contract: exit right after promotion for a
+/// supervisor to restart.
 fn cmd_ha_watch(
   primary : String,
   replica : String,
@@ -5976,6 +6157,7 @@ fn cmd_ha_watch(
   fail_threshold : Int32,
   json : Bool,
   once : Bool,
+  rebalance_on_return : Bool,
 ) -> Unit raise @io.IoError {
   // A threshold below 1 fires on the very first probe regardless of the
   // primary's health (0 >= 0 is always true) — a configuration error, not a
@@ -5986,32 +6168,76 @@ fn cmd_ha_watch(
   if interval < 1 {
     raise @io.IoError::Invalid("interval must be >= 1")
   }
-  let mut fails : Int32 = 0
-  while true {
-    if @backend_native.file_exists(primary) {
-      fails = 0
-    } else {
-      fails = fails + 1
+  let (r_role, _, _) = load_ha_state(replica)
+  let mut promoted = match r_role {
+    Some(r) => r == "primary"
+    None => false
+  }
+  if promoted {
+    // A restarted watcher finds the promotion already durable, but the active
+    // link may still point at the dead node if the first process died between
+    // saving the role and replacing the symlink.
+    @backend_native.replace_symlink(replica, active)
+  } else {
+    let mut fails : Int32 = 0
+    while true {
+      if ha_probe(primary) {
+        fails = 0
+      } else {
+        fails = fails + 1
+      }
+      if fails >= fail_threshold {
+        // The failover raises when the guardrails reject it (primary came
+        // back mid-watch, or another watcher already promoted the replica) —
+        // surfacing the refusal beats lying about a completed switch.
+        cmd_ha_failover(primary, replica, Some(active), [], json, false)
+        if json {
+          println(
+            "{\"watch\":true,\"primary\":\"" +
+            json_escape_str(primary) +
+            "\",\"promoted\":\"" +
+            json_escape_str(replica) +
+            "\",\"failover_complete\":true}",
+          )
+        } else {
+          println("ha-watch: primary unreachable, failover complete")
+        }
+        promoted = true
+        break
+      }
+      if once {
+        return
+      }
+      @backend_native.sleep_ms(interval)
     }
-    if fails >= fail_threshold {
-      // The failover raises when the guardrails reject it (primary came
-      // back mid-watch, or another watcher already promoted the replica) —
-      // surfacing the refusal beats lying about a completed switch.
-      cmd_ha_failover(primary, replica, Some(active), [], json, false)
+  }
+  if once || !rebalance_on_return {
+    return
+  }
+  // Return phase (3.5 fifth round): the old node is back when it has probed
+  // healthy for the same threshold; rebalance makes it a standby of the new
+  // primary. Reads/writes keep using the active link, which already points at
+  // the new primary.
+  let mut healthy : Int32 = 0
+  while true {
+    if ha_probe(primary) {
+      healthy = healthy + 1
+    } else {
+      healthy = 0
+    }
+    if healthy >= fail_threshold {
+      cmd_ha_rebalance(primary, replica, json)
       if json {
         println(
           "{\"watch\":true,\"primary\":\"" +
           json_escape_str(primary) +
-          "\",\"promoted\":\"" +
+          "\",\"rebalanced_from\":\"" +
           json_escape_str(replica) +
-          "\",\"failover_complete\":true}",
+          "\",\"rebalance_complete\":true}",
         )
       } else {
-        println("ha-watch: primary unreachable, failover complete")
+        println("ha-watch: old primary returned, rebalance complete")
       }
-      return
-    }
-    if once {
       return
     }
     @backend_native.sleep_ms(interval)
@@ -6027,18 +6253,29 @@ fn cmd_replicate(
 ) -> Unit raise @io.IoError {
   if follow {
     let mut was_ok = true
+    // First pass and the first pass after a failed one verify the common
+    // prefix (3.5 fifth round). Steady-state polls skip the O(n) digest; an
+    // outage switch is always preceded by failed passes, so the resync still
+    // catches equal-offset divergence.
+    let mut verify_content = true
     while true {
-      let n = replicate_pass(src, dst, allow_trim~) catch { _ => -1 }
+      let n = replicate_pass(src, dst, allow_trim~, verify_content~) catch {
+        _ => -1
+      }
       if n < 0 {
         if was_ok {
-          println("WARN replicate: source unavailable, retrying")
+          println(
+            "WARN replicate: source unavailable or sync refused, retrying",
+          )
           was_ok = false
         }
+        verify_content = true
       } else {
         if n > 0 || !was_ok {
           println("synced " + n.to_string() + " segment(s) to " + dst)
         }
         was_ok = true
+        verify_content = false
       }
       @backend_native.sleep_ms(replicate_interval_ms())
     }
@@ -19268,6 +19505,7 @@ fn dispatch(args : Array[String]) -> Unit raise @io.IoError {
       let mut threshold = 3
       let mut json = false
       let mut once = false
+      let mut rebalance_on_return = true
       let mut i = 4
       while i < args.length() {
         let a = args[i]
@@ -19284,12 +19522,23 @@ fn dispatch(args : Array[String]) -> Unit raise @io.IoError {
           json = true
         } else if a == "--once" {
           once = true
+        } else if a == "--no-rebalance" {
+          rebalance_on_return = false
         }
         i = i + 1
       }
       match active {
         Some(link) =>
-          cmd_ha_watch(args[2], args[3], link, interval, threshold, json, once)
+          cmd_ha_watch(
+            args[2],
+            args[3],
+            link,
+            interval,
+            threshold,
+            json,
+            once,
+            rebalance_on_return,
+          )
         None => raise @io.IoError::Invalid("ha-watch requires --active <link>")
       }
     }

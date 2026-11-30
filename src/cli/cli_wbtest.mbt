@@ -840,6 +840,119 @@ test "ttl-expire rewrites a mixed segment and audits the run (3.4)" {
 }
 
 ///|
+test "replication refuses equal-offset content divergence (3.5)" {
+  let p = "/tmp/moonlog-ha-div-p"
+  let r = "/tmp/moonlog-ha-div-r"
+  remove_tree(p)
+  remove_tree(r)
+  ignore(@backend_native.ensure_dir(p))
+  ignore(@backend_native.ensure_dir(r))
+  let plog = @backend_native.open_log_dir(p, (1_000_000 : Int64))
+  ignore(plog.append(b"a", b"1", 1L))
+  ignore(plog.append(b"b", b"2", 2L))
+  @backend_native.flush_meta(p, plog)
+  close_log(plog)
+  cmd_replicate(p, r, false, false)
+  // Both sides now append a third record at offset 2: p has c, r has d. The
+  // counts match, so the old offset-only guard would let the mirror overwrite
+  // d with c without a word.
+  let p2 = @backend_native.open_log_dir(p, (1_000_000 : Int64))
+  ignore(p2.append(b"c", b"3", 3L))
+  @backend_native.flush_meta(p, p2)
+  close_log(p2)
+  let r2 = @backend_native.open_log_dir(r, (1_000_000 : Int64))
+  ignore(r2.append(b"d", b"4", 4L))
+  @backend_native.flush_meta(r, r2)
+  close_log(r2)
+  match ha_prefix_diverged(p, r) {
+    Some(true) => ()
+    _ => panic()
+  }
+  let mut refused = false
+  ignore(replicate_pass(p, r)) catch {
+    e =>
+      match e {
+        @io.IoError::Invalid(msg) => {
+          refused = true
+          assert_true(msg.contains("diverge"))
+        }
+        _ => ()
+      }
+  }
+  assert_true(refused)
+  let r3 = @backend_native.open_log_dir(r, (1_000_000 : Int64))
+  match r3.get((2 : UInt64)) {
+    Some(rec) => assert_eq(rec.value, b"4")
+    None => panic()
+  }
+  close_log(r3)
+  // Rebalance is the explicit "new primary wins" path: it overwrites p and
+  // reports the overlap divergence (helper observable) instead of pretending
+  // only trailing offsets differed.
+  cmd_ha_rebalance(p, r, false)
+  match ha_prefix_diverged(p, r) {
+    Some(false) => ()
+    _ => panic()
+  }
+  let p3 = @backend_native.open_log_dir(p, (1_000_000 : Int64))
+  match p3.get((2 : UInt64)) {
+    Some(rec) => assert_eq(rec.value, b"4")
+    None => panic()
+  }
+  close_log(p3)
+  remove_tree(p)
+  remove_tree(r)
+}
+
+///|
+test "HA probes a mounted but unreadable primary and fails over (3.5)" {
+  let p = "/tmp/moonlog-ha-bad-p"
+  let r = "/tmp/moonlog-ha-bad-r"
+  let active = "/tmp/moonlog-ha-bad-active"
+  remove_tree(p)
+  remove_tree(r)
+  ignore(@backend_native.remove_file(active))
+  ignore(@backend_native.ensure_dir(p))
+  ignore(@backend_native.ensure_dir(r))
+  // The directory and its mount exist, but the MANIFEST is torn: file_exists
+  // alone still calls this node alive and the failover used to refuse.
+  @backend_native.write_file(p + "/MANIFEST", b"torn") catch {
+    _ => panic()
+  }
+  assert_true(@backend_native.file_exists(p))
+  assert_false(ha_probe(p))
+  assert_true(ha_probe(r))
+  // Replication must not mirror an unreadable source over a healthy replica.
+  let mut refused = false
+  ignore(replicate_pass(p, r)) catch {
+    e =>
+      match e {
+        @io.IoError::Invalid(msg) => {
+          refused = true
+          assert_true(msg.contains("unreadable"))
+        }
+        _ => ()
+      }
+  }
+  assert_true(refused)
+  cmd_ha_failover(p, r, Some(active), [], false, false)
+  let (r_role, _, _) = load_ha_state(r)
+  match r_role {
+    Some(role) => assert_eq(role, "primary")
+    None => panic()
+  }
+  // The stable active link resolves to the promoted replica.
+  let (a_role, _, _) = load_ha_state(active)
+  match a_role {
+    Some(role) => assert_eq(role, "primary")
+    None => panic()
+  }
+  ignore(@backend_native.remove_file(active))
+  remove_tree(p)
+  remove_tree(r)
+}
+
+///|
 fn test_ingest_options() -> IngestOptions {
   {
     format: "lines",
