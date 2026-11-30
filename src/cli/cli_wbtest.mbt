@@ -1637,3 +1637,16 @@ test "percentile of an empty window is zero, not a panic (5.3)" {
   // Nearest-rank on a non-empty window still answers normally.
   assert_eq(pct_of([1.0, 2.0, 3.0], 0.95), 3.0)
 }
+
+///|
+test "robot webhook body errcode decides delivery (5.4)" {
+  assert_true(notify_errcode_zero(b"{\"errcode\":0,\"errmsg\":\"ok\"}"))
+  assert_true(notify_errcode_zero(b"{\"errcode\": 0,\"errmsg\":\"ok\"}"))
+  // HTTP 200 with a business error is not a delivered notification.
+  assert_false(
+    notify_errcode_zero(b"{\"errcode\":310000,\"errmsg\":\"invalid token\"}"),
+  )
+  assert_false(notify_errcode_zero(b"{\"errmsg\":\"ok\"}"))
+  assert_false(notify_errcode_zero(b"not json"))
+  assert_false(notify_errcode_zero(b""))
+}

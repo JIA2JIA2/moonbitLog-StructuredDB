@@ -14482,6 +14482,46 @@ fn abs_double(v : Double) -> Double {
 }
 
 ///|
+/// Whether a robot webhook response carries `"errcode":0`. DingTalk and WeCom
+/// answer HTTP 200 even for an invalid token or a throttled robot, with the
+/// failure only in the JSON body; curl -f alone reported those as delivered.
+fn notify_errcode_zero(body : Bytes) -> Bool {
+  let fields = @core.json_object_fields(body) catch { _ => return false }
+  for pair in fields {
+    if ctx_bytes_eq_ci(pair.0, b"errcode") {
+      return pair.1 == b"0"
+    }
+  }
+  false
+}
+
+///|
+/// POST one robot payload and verify both the transport (curl -f) and the
+/// body-level errcode. The response is captured to a temp file because
+/// run_command only exposes the exit code and stdout must stay clean for
+/// --json callers.
+fn notify_robot_post(payload : String, url : String, channel : String) -> Bool {
+  let resp = "/tmp/moonlog_notify_" +
+    channel +
+    "." +
+    now_ms().to_string() +
+    ".json"
+  let cmd = "curl -s -f -m 5 -o " +
+    @core.shell_quote(resp) +
+    " -X POST -H 'Content-Type: application/json' --data " +
+    @core.shell_quote(payload) +
+    " " +
+    @core.shell_quote(url)
+  let rc = @backend_native.run_command(cmd)
+  let mut ok = rc == 0
+  if ok {
+    ok = notify_errcode_zero(@backend_native.read_file(resp))
+  }
+  ignore(@backend_native.remove_file(resp))
+  ok
+}
+
+///|
 /// Deliver an alert event to the configured external channels: append it as a
 /// JSON line to `--notify-file` and/or POST it to `--webhook` via curl. The
 /// caller prints the human-readable line itself. With `notify_dry` nothing is
@@ -14528,17 +14568,16 @@ fn dispatch_notification(
     }
     return 0
   }
+  let mut failures : Int32 = 0
   match notify_file {
-    Some(path) => {
-      let existing = @backend_native.read_file(path)
-      @backend_native.write_file(
-        path,
-        existing + @utf8.encode(event_json + "\n"),
-      )
-    }
+    Some(path) =>
+      // O_APPEND: two watch processes writing the same notify file must not
+      // overwrite each other's events (read+rewrite lost concurrent appends).
+      @backend_native.append_file(path, @utf8.encode(event_json + "\n")) catch {
+        _ => failures = failures + 1
+      }
     None => ()
   }
-  let mut failures : Int32 = 0
   match webhook {
     Some(url) => {
       let cmd = "curl -s -f -m 5 -o /dev/null -X POST -H 'Content-Type: application/json' --data " +
@@ -14609,15 +14648,8 @@ fn notify_extra(
         } else {
           println("[dry-run] dingtalk --data " + payload + " -> " + url)
         }
-      } else {
-        let cmd = "curl -s -f -m 5 -o /dev/null -X POST -H 'Content-Type: application/json' --data " +
-          @core.shell_quote(payload) +
-          " " +
-          @core.shell_quote(url)
-        let rc = @backend_native.run_command(cmd)
-        if rc != 0 {
-          failures = failures + 1
-        }
+      } else if !notify_robot_post(payload, url, "dingtalk") {
+        failures = failures + 1
       }
     }
     None => ()
@@ -14639,15 +14671,8 @@ fn notify_extra(
         } else {
           println("[dry-run] wecom --data " + payload + " -> " + url)
         }
-      } else {
-        let cmd = "curl -s -f -m 5 -o /dev/null -X POST -H 'Content-Type: application/json' --data " +
-          @core.shell_quote(payload) +
-          " " +
-          @core.shell_quote(url)
-        let rc = @backend_native.run_command(cmd)
-        if rc != 0 {
-          failures = failures + 1
-        }
+      } else if !notify_robot_post(payload, url, "wecom") {
+        failures = failures + 1
       }
     }
     None => ()
@@ -14662,7 +14687,6 @@ fn notify_extra(
             "\n\n" +
             summary +
             "\n"
-          @backend_native.write_file(eml, @utf8.encode(mail))
           let cmd = "curl -s -m 10 " +
             @core.shell_quote(smtp) +
             " --mail-from moonlog@localhost --mail-rcpt " +
@@ -14680,7 +14704,11 @@ fn notify_extra(
               println("[dry-run] email " + cmd)
             }
           } else {
+            @backend_native.write_file(eml, @utf8.encode(mail))
             let rc = @backend_native.run_command(cmd)
+            // The .eml carries the alert body; leaving one per notification
+            // leaked a file (and its content) into /tmp on every alert.
+            ignore(@backend_native.remove_file(eml))
             if rc != 0 {
               failures = failures + 1
             }
@@ -15067,6 +15095,13 @@ fn cmd_watch(
   let mut future_dropped : Int32 = 0
   let mut realerts : Int32 = 0
   let mut last_realert : Int64 = 0
+  // Delivery retry (5.4): a transition is emitted once, so a failed first
+  // delivery would otherwise be lost for the whole episode. Due=0 means no
+  // retry pending; at most 3 attempts, 5s apart, then the endpoint is given
+  // up (bounded, so a dead webhook cannot become its own storm).
+  let mut notify_retry_due : Int64 = 0
+  let mut notify_retry_n : Int32 = 0
+  let mut notify_retries : Int32 = 0
   let mut go = true
   while go && !@backend_native.shutdown_requested() {
     // Pull new records into the window buffer.
@@ -15339,6 +15374,8 @@ fn cmd_watch(
             dispatch_notification(event, notify_file, webhook, notify_dry, json)
           if fails > 0 {
             notify_failures = notify_failures + fails
+            notify_retry_due = now + 5_000L
+            notify_retry_n = 0
             if !json {
               println(
                 "warning: " +
@@ -15346,6 +15383,9 @@ fn cmd_watch(
                 " notification channel(s) failed",
               )
             }
+          } else {
+            notify_retry_due = 0
+            notify_retry_n = 0
           }
         }
         @backend_native.flush_stdout()
@@ -15356,6 +15396,8 @@ fn cmd_watch(
         firing = false
         resolutions = resolutions + 1
         calm_rounds = 0
+        notify_retry_due = 0
+        notify_retry_n = 0
         let event = "{\"kind\":\"" +
           kind_str +
           "\",\"rule\":\"" +
@@ -15409,11 +15451,78 @@ fn cmd_watch(
         @backend_native.flush_stdout()
       }
     }
+    // Bounded delivery retry (5.4): see the state variables above.
+    if violated &&
+      firing &&
+      notify_retry_due > 0 &&
+      !suppressed &&
+      now >= notify_retry_due &&
+      notify_retry_n < 3 {
+      notify_retry_n = notify_retry_n + 1
+      notify_retries = notify_retries + 1
+      let event = "{\"kind\":\"" +
+        kind_str +
+        "\",\"rule\":\"" +
+        json_escape_str(match_text) +
+        "\",\"state\":\"firing\",\"retry\":true,\"value\":" +
+        cur_value +
+        ",\"threshold\":" +
+        thr_str +
+        ",\"window_sec\":" +
+        win_s +
+        ",\"stat\":\"" +
+        metric_stat +
+        "\",\"ts\":" +
+        now.to_string() +
+        sup_json +
+        "}"
+      let summary = "ALERT retry firing " +
+        kind_str +
+        " value=" +
+        cur_value +
+        " over window " +
+        win_s +
+        "s"
+      if json {
+        println(event)
+      } else {
+        println(summary)
+      }
+      let fails = notify_extra(
+          summary, dingtalk, wecom, email_to, smtp_url, notify_dry, json,
+        ) +
+        dispatch_notification(event, notify_file, webhook, notify_dry, json)
+      if fails > 0 {
+        notify_failures = notify_failures + fails
+        notify_retry_due = if notify_retry_n >= 3 {
+          (0 : Int64)
+        } else {
+          now + 5_000L
+        }
+        if !json {
+          println(
+            "warning: " +
+            fails.to_string() +
+            " notification channel(s) failed (retry " +
+            notify_retry_n.to_string() +
+            "/3)",
+          )
+        }
+      } else {
+        notify_retry_due = 0
+        notify_retry_n = 0
+      }
+      @backend_native.flush_stdout()
+    }
     // Re-alert (5.4): while still firing, re-send the alert every
     // --re-alert-sec so an ongoing outage stays visible — the transition
     // dedup alone would go silent after the first ALERT. Bounded by the
     // period (no storm) and suppressed by --snooze-until like any delivery.
-    if violated && firing && realert_ms > 0 && now - last_realert >= realert_ms {
+    if violated &&
+      firing &&
+      realert_ms > 0 &&
+      notify_retry_due == 0 &&
+      now - last_realert >= realert_ms {
       realerts = realerts + 1
       last_realert = now
       let event = "{\"kind\":\"" +
@@ -15563,6 +15672,8 @@ fn cmd_watch(
       future_dropped.to_string() +
       ",\"realerts\":" +
       realerts.to_string() +
+      ",\"retries\":" +
+      notify_retries.to_string() +
       ",\"stat\":\"" +
       metric_stat +
       "\",\"window_sec\":" +
@@ -15589,6 +15700,8 @@ fn cmd_watch(
       suppressed_events.to_string() +
       ", re-alerts " +
       realerts.to_string() +
+      ", retries " +
+      notify_retries.to_string() +
       ", stat " +
       metric_stat +
       ", buffer_dropped " +
@@ -15638,7 +15751,12 @@ fn cmd_watch(
 ///                                    a minute in the future are dropped, so a
 ///                                    broken producer clock cannot re-fire
 ///                                    forever); empty windows yield p95=0
-///                                    instead of aborting; fresh
+///                                    instead of aborting; failed deliveries
+///                                    retry up to 3 times, 5s apart (retries
+///                                    in the summary), and robot errcode != 0
+///                                    counts as a delivery failure, so a
+///                                    transient webhook outage does not lose
+///                                    the alert; fresh
 ///                                    records re-evaluate immediately; events
 ///                                    are flushed for real-time pipes;
 ///                                    SIGTERM/SIGINT exits with a summary
